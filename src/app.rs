@@ -240,7 +240,7 @@ impl ElyCodeApp {
     // ---------------------------------------------------------------------
 
     fn load_workspace(&mut self, root: PathBuf, quiet: bool, cx: &mut Context<Self>) {
-        let root = std::fs::canonicalize(&root).unwrap_or(root);
+        let root = std::path::absolute(&root).unwrap_or(root);
         if !root.is_dir() {
             log::error!("workspace: {} is not a folder", root.display());
             if !quiet {
@@ -290,7 +290,7 @@ impl ElyCodeApp {
                 }
             }
         };
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let path = std::path::absolute(&path).unwrap_or(path);
 
         if let Some(ix) = self
             .docs
@@ -636,7 +636,7 @@ impl ElyCodeApp {
         }
         std::fs::write(&path, &text)
             .map_err(|error| format!("{} does not write: {error}", path.display()))?;
-        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        let path = std::path::absolute(&path).unwrap_or(path);
         let title: SharedString = path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())

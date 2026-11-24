@@ -59,13 +59,7 @@ fn main() {
     let settings = settings::load();
     let (workspace, initial_file) = match target {
         Some(path) => {
-            let path = if path.is_absolute() {
-                path
-            } else {
-                std::env::current_dir()
-                    .map(|dir| dir.join(&path))
-                    .unwrap_or(path)
-            };
+            let path = std::path::absolute(&path).unwrap_or(path);
             if path.is_dir() {
                 (Some(path), None)
             } else if path.is_file() {

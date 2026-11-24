@@ -22,7 +22,7 @@ ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个窗口�
 | 区域 | 功能 |
 | --- | --- |
 | 文件树 | 打开 / 重开文件夹、展开折叠、目录优先排序、文件类型图标、刷新、忽略 `.git` / `target` / `node_modules` 等 |
-| 编辑器 | 行号、语法着色（Rust、JS/TS、Python、Go、C/C++、JSON、Markdown、Shell、SQL 等）、括号彩虹、折叠、粘性滚动、小地图、多光标 |
+| 编辑器 | 行号、语法着色（Rust、JS/TS、Python、Go、C/C++、JSON、Shell、SQL 等；Markdown / 纯文本不着色）、括号彩虹、折叠、粘性滚动、小地图、多光标 |
 | 标签页 | 选择、关闭、未保存圆点、关闭前确认、空标签区双击新建 |
 | 文件 | 打开、保存、另存为（相对路径按工作区解析，自动创建父目录）、未命名文档 |
 | 导航 | `Ctrl/Cmd+P` 快速打开文件，`Ctrl/Cmd+Shift+P` 命令面板，启动参数直接打开文件或文件夹 |
@@ -75,7 +75,7 @@ xcode-select --install
 ```bash
 sudo apt update
 sudo apt install -y build-essential pkg-config cmake \
-  libfontconfig1-dev libwayland-dev libxkbcommon-dev \
+  libfontconfig1-dev libfreetype6-dev libwayland-dev libxkbcommon-dev \
   libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
   libxcb-xfixes0-dev libssl-dev
 ```
@@ -198,6 +198,7 @@ src/
 - 换行符统一按 LF 展示，保存时不主动转换；不会监听磁盘上的外部修改。
 - 未命名文档“另存为”一个新的扩展名后，状态栏语言会更新，但语法着色要等重新打开文件才按新语言生效。
 - 重启只恢复上次打开的文件夹，不恢复打开的标签页和光标位置。
+- 切换文件夹时已经打开的标签页会保留（包括来自旧文件夹的文件）。
 - 打开文件夹使用应用内路径输入框，没有调用系统原生文件选择器。
 - 关闭窗口不会逐页询问未保存内容；关闭**标签页**时会询问。
 - 毛玻璃效果取决于平台：Windows 使用 GPUI 的 `Blurred`（Win10 为 Acrylic，拖动时可能略有延迟；Win11 正常），Linux 需要合成器支持，macOS 的系统模糊由 GPUI 提供。
