@@ -5,11 +5,9 @@ edition = "2024"
 rust-version = "1.98"
 license = "MIT"
 description = "A quiet, fast code and text editor for the Ely product family, on Rust and GPUI."
-repository = "https://github.com/ELY-Open-Source/ElyCode"
 publish = false
 
 [dependencies]
-anyhow = "1"
 # Ely's component library, pinned to the revision this editor was written against.
 ely-gpui-component = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", rev = "3a7f960b457b6c0d155264a97923f1e85062ad03" }
 env_logger = "0.11"
