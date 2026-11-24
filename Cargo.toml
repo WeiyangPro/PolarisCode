@@ -1,0 +1,29 @@
+[package]
+name = "elycode"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+description = "A quiet, fast code and text editor for the Ely product family, on Rust and GPUI."
+repository = "https://github.com/ELY-Open-Source/ElyCode"
+publish = false
+
+[dependencies]
+anyhow = "1"
+# Ely's component library, pinned to the revision this editor was written against.
+ely-gpui-component = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", rev = "3a7f960b457b6c0d155264a97923f1e85062ad03" }
+env_logger = "0.11"
+gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit", "wayland", "x11"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+lto = "thin"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-clippy"))'] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
