@@ -40,7 +40,7 @@ fn main() {
     let mut target: Option<PathBuf> = None;
     for arg in std::env::args_os().skip(1) {
         let text = arg.to_string_lossy();
-        if text == "-h" || text == "--help" {
+        if text.as_ref() == "-h" || text.as_ref() == "--help" {
             println!(
                 "ElyCode — a quiet, fast editor for code and text.\n\n\
                  Usage: elycode [PATH]\n\n\
@@ -48,7 +48,7 @@ fn main() {
             );
             return;
         }
-        if text.starts_with('-') {
+        if text.as_ref().starts_with('-') {
             log::warn!("app: unknown flag {text}; ignored");
             continue;
         }
