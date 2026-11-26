@@ -1978,6 +1978,7 @@ dependencies = [
  "env_logger",
  "gpui-pre",
  "gpui-pre-platform",
+ "jiff 0.2.46",
  "log",
  "regex",
  "serde",

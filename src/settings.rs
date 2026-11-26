@@ -1,5 +1,5 @@
-//! ElyCode 在多次运行之间保留的内容：主题、玻璃效果、上次打开的文件夹
-//! 以及最近打开的文件。
+//! ElyCode 在多次运行之间保留的内容：主题、玻璃效果、最近项目
+//! 以及上次关闭时的编辑会话。
 
 use std::path::PathBuf;
 
@@ -34,17 +34,6 @@ fn nearest(value: f32, choices: &[f32]) -> f32 {
         .unwrap_or(value)
 }
 
-/// 编辑器启动时进入哪个状态。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StartupMode {
-    /// 空白主页；隐藏资源管理器。
-    #[default]
-    Home,
-    /// 上次的工作目录和标签页。
-    LastSession,
-}
-
 /// 最近打开过的目录或文件，只用于快捷入口，不代表磁盘上的任何所有权。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentProject {
@@ -52,6 +41,9 @@ pub struct RecentProject {
     pub path: String,
     /// 是目录还是文件。
     pub is_dir: bool,
+    /// 最近打开时间，Unix 秒；旧记录为 0。
+    #[serde(default)]
+    pub opened_at: u64,
 }
 
 /// 上次关闭前的编辑器进度。
@@ -71,8 +63,6 @@ pub struct Settings {
     pub glass: bool,
     /// 资源管理器栏是否打开。
     pub sidebar: bool,
-    /// 启动时打开主页还是上次编辑。
-    pub startup: StartupMode,
     /// 最近打开的目录和文件，最新的在前。
     pub recent_projects: Vec<RecentProject>,
     /// 最后一次打开的工作环境：目录，或独立的文件。
@@ -119,7 +109,6 @@ impl Default for Settings {
         Self {
             glass: true,
             sidebar: true,
-            startup: StartupMode::Home,
             recent_projects: Vec::new(),
             last_project: None,
             session: EditorSession::default(),
@@ -174,13 +163,13 @@ impl Settings {
         self.ui_font_px = nearest(self.ui_font_px, &UI_FONT_SIZES);
         self.background_opacity = self.background_opacity.clamp(0.2, 1.0);
         let mut projects = std::collections::HashSet::new();
-        self.recent_projects.retain(|project| {
-            let path = project.path.trim();
-            !path.is_empty() && projects.insert(path.to_string())
-        });
         for project in &mut self.recent_projects {
             project.path = project.path.trim().to_string();
         }
+        self.recent_projects
+            .retain(|project| !project.path.is_empty() && projects.insert(project.path.clone()));
+        self.recent_projects
+            .sort_by(|a, b| b.opened_at.cmp(&a.opened_at));
         self.recent_projects.truncate(50);
         if let Some(last) = &mut self.last_project {
             last.path = last.path.trim().to_string();
@@ -276,7 +265,7 @@ pub fn save(settings: &Settings) {
 
 #[cfg(test)]
 mod tests {
-    use super::{EditorSession, RecentProject, Settings, StartupMode};
+    use super::{EditorSession, RecentProject, Settings};
 
     #[test]
     fn defaults_are_a_dark_ely_theme_with_glass_and_no_folder() {
@@ -298,8 +287,8 @@ mod tests {
         assert!(settings.smooth_scroll);
         assert!(settings.last_folder.is_none());
         assert!(settings.recent_files.is_empty());
-        assert_eq!(settings.startup, StartupMode::Home);
         assert!(settings.recent_projects.is_empty());
+        assert!(settings.last_project.is_none());
         assert_eq!(settings.session, EditorSession::default());
     }
 
@@ -342,21 +331,23 @@ mod tests {
     }
 
     #[test]
-    fn startup_history_and_session_round_trip_and_dedupe() {
+    fn recent_history_is_deduped_sorted_and_session_round_trips() {
         let settings = Settings {
-            startup: StartupMode::LastSession,
             recent_projects: vec![
                 RecentProject {
                     path: "C:/one".to_string(),
                     is_dir: true,
+                    opened_at: 100,
                 },
                 RecentProject {
                     path: "C:/one".to_string(),
                     is_dir: true,
+                    opened_at: 100,
                 },
                 RecentProject {
                     path: "C:/file.rs".to_string(),
                     is_dir: false,
+                    opened_at: 200,
                 },
             ],
             session: EditorSession {
@@ -367,10 +358,10 @@ mod tests {
         };
         let text = serde_json::to_string(&settings).expect("JSON writes");
         let mut back: Settings = serde_json::from_str(&text).expect("JSON reads");
-        assert_eq!(back.startup, StartupMode::LastSession);
         back.normalize();
         assert_eq!(back.recent_projects.len(), 2);
-        assert_eq!(back.recent_projects[0].path, "C:/one");
+        assert_eq!(back.recent_projects[0].path, "C:/file.rs");
+        assert_eq!(back.recent_projects[1].path, "C:/one");
         assert_eq!(back.session.open_files, ["C:/file.rs"]);
         assert_eq!(back.session.active_file.as_deref(), Some("C:/file.rs"));
     }

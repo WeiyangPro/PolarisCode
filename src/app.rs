@@ -12,7 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use ely_gpui_component::{
@@ -47,6 +47,7 @@ use gpui::{
     WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowId, WindowOptions, actions,
     canvas, div, img, point, prelude::*, px, relative, size,
 };
+use jiff::{Timestamp, tz::TimeZone};
 use serde_json::Value;
 
 use crate::sidebar::{Panel as SidebarPanel, SidebarRail, Utility as SidebarUtility};
@@ -55,8 +56,8 @@ use crate::{
     git::panel::{Acted as GitActed, GitPanel},
     lsp, search, settings,
     settings::{
-        CODE_BASE_PX, EDITOR_FONT_SIZES, EditorSession, RecentProject, Settings, StartupMode,
-        UI_BASE_PX, UI_FONT_SIZES,
+        CODE_BASE_PX, EDITOR_FONT_SIZES, EditorSession, RecentProject, Settings, UI_BASE_PX,
+        UI_FONT_SIZES,
     },
     symbols, syntax_plugins, theme_presets,
 };
@@ -134,6 +135,7 @@ enum Overlay {
     CloseTab(usize),
     TreeMenu(TreeMenuUi),
     DeletePath(DeleteTarget),
+    ExitProject,
     Projects(ProjectMenuUi),
 }
 
@@ -252,6 +254,7 @@ enum OverlayKind {
     Rename,
     TreeMenu,
     DeletePath,
+    ExitProject,
     Projects,
     CloseTab(usize),
 }
@@ -762,6 +765,7 @@ impl ElyCodeApp {
         self.settings.last_project = Some(RecentProject {
             path: root.to_string_lossy().to_string(),
             is_dir: true,
+            opened_at: now_seconds(),
         });
         self.settings.sidebar = true;
         let name = folder_name(&root);
@@ -1448,6 +1452,95 @@ impl ElyCodeApp {
     fn clear_project_records(&mut self, cx: &mut Context<Self>) {
         self.settings.recent_projects.clear();
         self.persist();
+        cx.notify();
+    }
+
+    /// 当前编辑环境：打开的目录，或没有目录时最后打开的独立文件。
+    fn current_project(&self) -> Option<RecentProject> {
+        if let Some(root) = &self.workspace {
+            let path = root.to_string_lossy().to_string();
+            return Some(
+                self.settings
+                    .last_project
+                    .clone()
+                    .filter(|project| project.path == path)
+                    .unwrap_or(RecentProject {
+                        path,
+                        is_dir: true,
+                        opened_at: 0,
+                    }),
+            );
+        }
+        self.settings.last_project.clone()
+    }
+
+    /// 请求退出当前项目；有未保存文档时先确认。
+    fn request_exit_project(&mut self, cx: &mut Context<Self>) {
+        if self.current_project().is_none() {
+            return;
+        }
+        if self.docs.iter().any(|doc| doc.dirty) {
+            self.completion = None;
+            self.hover = None;
+            self.overlay = Overlay::ExitProject;
+            self.overlay_window = Some(self.main_window);
+            self.pending_focus = false;
+            cx.notify();
+        } else {
+            self.exit_project(cx);
+        }
+    }
+
+    /// 关闭所有标签和目录，回到编辑器未打开任何项目的状态。
+    fn exit_project(&mut self, cx: &mut Context<Self>) {
+        let open_paths: Vec<PathBuf> = self
+            .docs
+            .iter()
+            .filter_map(|doc| doc.path.clone())
+            .collect();
+        for path in open_paths {
+            self.lsp_close_document(&path);
+        }
+        self.docs.clear();
+        self.active = None;
+        self.cursor = (1, 1);
+        self.cursor_trail = None;
+        self.trail_last = None;
+        self.caret_glide = None;
+        self.pending_open_path = None;
+        self.workspace = None;
+        self.tree = None;
+        self.files.clear();
+        self.git = None;
+        self.git_root = None;
+        self._git_observed = None;
+        self._git_acted = None;
+        self.project_symbols = None;
+        self.lsp = None;
+        self.lsp_initialized = false;
+        self.lsp_failed = false;
+        self.lsp_pending.clear();
+        self.lsp_generation += 1;
+        self.lsp_problems.clear();
+        self.completion = None;
+        self.hover = None;
+        if let Some(search) = &mut self.search {
+            search.generation += 1;
+            search.results.clear();
+            search.hits = 0;
+            search.truncated = false;
+            search.searching = false;
+        }
+        self.settings.last_project = None;
+        self.settings.last_folder = None;
+        self.settings.session = EditorSession::default();
+        self.settings.sidebar = true;
+        self.overlay = Overlay::None;
+        self.overlay_window = None;
+        self.pending_focus = true;
+        self.persist();
+        self.set_notice("已退出当前项目", false, cx);
+        log::info!("项目：已退出当前编辑环境，标签页已关闭");
         cx.notify();
     }
 
@@ -2304,10 +2397,31 @@ impl ElyCodeApp {
         self.settings
             .recent_projects
             .retain(|project| project.path != text);
-        self.settings
-            .recent_projects
-            .insert(0, RecentProject { path: text, is_dir });
+        self.settings.recent_projects.insert(
+            0,
+            RecentProject {
+                path: text,
+                is_dir,
+                opened_at: now_seconds(),
+            },
+        );
         self.settings.recent_projects.truncate(50);
+    }
+
+    /// 更新一条已有记录的最近打开时间，不新增记录。
+    fn touch_project_record(&mut self, path: &Path) {
+        let text = path.to_string_lossy().to_string();
+        if let Some(project) = self
+            .settings
+            .recent_projects
+            .iter_mut()
+            .find(|project| project.path == text)
+        {
+            project.opened_at = now_seconds();
+            self.settings
+                .recent_projects
+                .sort_by(|a, b| b.opened_at.cmp(&a.opened_at));
+        }
     }
 
     /// 文件只有在没有打开目录时才算一个独立“项目”；目录内的文件不污染最近项目。
@@ -2319,10 +2433,11 @@ impl ElyCodeApp {
         self.settings.last_project = Some(RecentProject {
             path: path.to_string_lossy().to_string(),
             is_dir: false,
+            opened_at: now_seconds(),
         });
     }
 
-    /// 保存当前标签页顺序与活动文件，供“上次编辑”启动模式恢复。
+    /// 保存当前标签页顺序与活动文件，供下次启动时恢复编辑进度。
     fn remember_session(&mut self) {
         let open_files: Vec<String> = self
             .docs
@@ -4557,6 +4672,7 @@ impl ElyCodeApp {
             }),
             Overlay::TreeMenu(_) => Some(OverlayKind::TreeMenu),
             Overlay::DeletePath(_) => Some(OverlayKind::DeletePath),
+            Overlay::ExitProject => Some(OverlayKind::ExitProject),
             Overlay::Projects(_) => Some(OverlayKind::Projects),
             Overlay::CloseTab(ix) => Some(OverlayKind::CloseTab(*ix)),
         }
@@ -5856,6 +5972,7 @@ impl ElyCodeApp {
             | OverlayKind::Rename => self.prompt_overlay(cx),
             OverlayKind::TreeMenu => self.tree_menu_overlay(window, cx),
             OverlayKind::DeletePath => self.delete_path_overlay(cx),
+            OverlayKind::ExitProject => self.exit_project_overlay(cx),
             OverlayKind::Projects => self.project_menu_overlay(window, cx),
             OverlayKind::CloseTab(ix) => self.close_tab_overlay(ix, cx),
         };
@@ -6991,44 +7108,6 @@ impl ElyCodeApp {
                     let _ = this.update(cx, |this, cx| this.set_lsp_enabled(on, cx));
                 })
         };
-        let session_count = self.settings.session.open_files.len();
-        let startup = {
-            let this = this.clone();
-            let selected = match self.settings.startup {
-                StartupMode::Home => "home",
-                StartupMode::LastSession => "last_session",
-            };
-            SegmentedControl::new("settings-startup", selected)
-                .segment("home", "主页", None)
-                .segment("last_session", "上次编辑", None)
-                .size(ControlSize::Sm)
-                .on_change(move |key, _, cx| {
-                    let mode = if key.as_ref() == "last_session" {
-                        StartupMode::LastSession
-                    } else {
-                        StartupMode::Home
-                    };
-                    let _ = this.update(cx, |this, cx| {
-                        this.settings.startup = mode;
-                        this.persist();
-                        cx.notify();
-                    });
-                })
-        };
-        let startup_section = SettingsSection::new("启动与进度")
-            .description("“上次编辑”会保存并还原文件标签页；未命名标签的未保存内容不会写入配置。")
-            .row(
-                SettingsRow::new("启动时打开")
-                    .description(match self.settings.startup {
-                        StartupMode::Home => {
-                            "启动后隐藏资源管理器，显示没有标签的主页。".to_string()
-                        }
-                        StartupMode::LastSession => format!(
-                            "打开上次的工作目录并还原标签页；当前记录了 {session_count} 个文件。目录无效时回退到未打开状态。"
-                        ),
-                    })
-                    .control(div().w(px(260.0)).child(startup)),
-            );
         let fonts = SettingsSection::new("字体")
             .row(
                 SettingsRow::new("界面字体")
@@ -7100,7 +7179,6 @@ impl ElyCodeApp {
             .flex()
             .flex_col()
             .gap_6()
-            .child(startup_section)
             .child(fonts)
             .child(cursor)
             .child(scrolling)
@@ -7761,10 +7839,17 @@ impl ElyCodeApp {
         let top = (at.y - px(18.0))
             .max(px(8.0))
             .min((viewport.height - max_height - px(8.0)).max(px(8.0)));
-        let projects = self.settings.recent_projects.clone();
+        let mut projects = self.settings.recent_projects.clone();
+        projects.sort_by(|a, b| b.opened_at.cmp(&a.opened_at));
+        let current = self.current_project();
+        let current_path = current.as_ref().map(|project| project.path.clone());
+        let has_history = !projects.is_empty();
         let this = cx.entity();
         let mut rows = Vec::new();
         for project in projects {
+            if current_path.as_deref() == Some(project.path.as_str()) {
+                continue;
+            }
             let path = PathBuf::from(&project.path);
             let is_dir = project.is_dir;
             let available = if is_dir {
@@ -7795,6 +7880,7 @@ impl ElyCodeApp {
                             this.set_notice("目录不存在，已从最近项目移除", true, cx);
                         }
                     } else if open_path.is_file() {
+                        this.touch_project_record(&open_path);
                         this.open_path(open_path.clone(), window, cx, false, false);
                     } else {
                         this.remove_project_record(&open_path, cx);
@@ -7864,7 +7950,11 @@ impl ElyCodeApp {
                                 .text_ellipsis()
                                 .text_size(text_xs)
                                 .text_color(colors.fg_subtle)
-                                .child(project.path.clone()),
+                                .child(format!(
+                                    "{} · {}",
+                                    project.path,
+                                    project_time_label(project.opened_at)
+                                )),
                         ),
                 );
             rows.push(
@@ -7889,7 +7979,84 @@ impl ElyCodeApp {
                     let _ = this.update(cx, |this, cx| this.clear_project_records(cx));
                 })
         });
-        let empty = rows.is_empty().then(|| {
+        let has_current = current.is_some();
+        let current_bar = current.map(|project| {
+            let path = PathBuf::from(&project.path);
+            let name = if project.is_dir {
+                folder_name(&path)
+            } else {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| project.path.clone())
+            };
+            let time = project_time_label(project.opened_at);
+            let this = this.clone();
+            let exit = Button::new("project-exit-current", "退出")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.request_exit_project(cx));
+                });
+            div()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .border_b_1()
+                .border_color(colors.border)
+                .bg(colors.surface)
+                .child(
+                    div()
+                        .text_size(text_xs)
+                        .text_color(colors.fg_subtle)
+                        .child("当前项目"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(if project.is_dir {
+                            Icon::new(IconName::FolderOpen)
+                                .size(IconSize::Sm)
+                                .color(colors.accent)
+                        } else {
+                            Icon::new(IconName::FileText)
+                                .size(IconSize::Sm)
+                                .color(colors.accent)
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(text_sm)
+                                        .text_color(colors.fg)
+                                        .child(name),
+                                )
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(text_xs)
+                                        .text_color(colors.fg_subtle)
+                                        .child(format!("{} · {}", project.path, time)),
+                                ),
+                        )
+                        .child(exit),
+                )
+        });
+        let empty = (!has_history && !has_current).then(|| {
             div()
                 .flex()
                 .flex_col()
@@ -7963,6 +8130,7 @@ impl ElyCodeApp {
                     )
                     .children(clear),
             )
+            .children(current_bar)
             .child(
                 div()
                     .id("projects-menu-scroll")
@@ -7999,6 +8167,95 @@ impl ElyCodeApp {
             .on_mouse_down(MouseButton::Right, move |_, window, cx| {
                 window.prevent_default();
                 let _ = close_right.update(cx, |this, cx| this.dismiss_overlay(cx));
+            })
+            .child(card)
+            .into_any_element()
+    }
+
+    /// 退出当前项目前的确认，提醒会关闭所有标签页。
+    fn exit_project_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(project) = self.current_project() else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let text_sm = theme.text_size(TextSize::Sm);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let dirty = self.docs.iter().filter(|doc| doc.dirty).count();
+        let this = cx.entity();
+        let cancel = {
+            let this = this.clone();
+            Button::new("exit-project-cancel", "取消")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.dismiss_overlay(cx));
+                })
+        };
+        let confirm = {
+            let this = this.clone();
+            Button::new("exit-project-confirm", "退出项目")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Danger)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.exit_project(cx));
+                })
+        };
+        let card = div()
+            .w(px(500.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_color(colors.fg)
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Lg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("退出当前项目？"),
+            )
+            .child(
+                div()
+                    .text_size(text_sm)
+                    .text_color(colors.fg_muted)
+                    .child(project.path),
+            )
+            .child(div().text_size(text_xs).text_color(colors.fg_subtle).child(
+                "会关闭所有标签页并回到未打开状态；最近项目历史仍保留，磁盘文件不会被删除。",
+            ))
+            .when(dirty > 0, |card| {
+                card.child(
+                    div()
+                        .rounded(radius)
+                        .bg(colors.danger_subtle)
+                        .px_3()
+                        .py_2()
+                        .text_size(text_xs)
+                        .text_color(colors.danger)
+                        .child(format!(
+                            "有 {dirty} 个标签页存在未保存修改；继续退出会丢失这些修改。"
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1()
+                    .child(cancel)
+                    .child(confirm),
+            );
+        let dismiss = cx.entity();
+        Backdrop::new("exit-project-scrim")
+            .on_dismiss(move |_, cx| {
+                let _ = dismiss.update(cx, |this, cx| this.dismiss_overlay(cx));
             })
             .child(card)
             .into_any_element()
@@ -8400,6 +8657,30 @@ fn folder_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+/// 当前 Unix 秒，用于最近项目排序和显示。
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+/// 最近项目的本地时间文字；旧记录没有时间时显示“较早打开”。
+fn project_time_label(seconds: u64) -> String {
+    if seconds == 0 {
+        return "较早打开".to_string();
+    }
+    Timestamp::from_second(seconds as i64)
+        .ok()
+        .map(|timestamp| {
+            timestamp
+                .to_zoned(TimeZone::system())
+                .strftime("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|| "未知时间".to_string())
 }
 
 /// 把 `path` 中来自 `old` 的前缀替换为 `new`。

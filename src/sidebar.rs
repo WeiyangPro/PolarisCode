@@ -18,19 +18,9 @@ use ely_gpui_component::{
     theme::{ActiveTheme, Elevation, IconSize, Radius},
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Background, ClickEvent, Hsla, IntoElement,
-    ParentElement, Pixels, Point, RenderOnce, SharedString, Styled, Window, div, linear_color_stop,
-    linear_gradient, prelude::*, px, transparent_black,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Hsla, IntoElement, ParentElement, Pixels,
+    Point, RenderOnce, SharedString, Styled, Window, div, prelude::*, px,
 };
-
-/// 侧栏选中项的柔和渐变，避免整块纯色圆角矩形。
-fn selected_fill(accent: Hsla) -> Background {
-    linear_gradient(
-        90.0,
-        linear_color_stop(accent.opacity(0.18), 0.0),
-        linear_color_stop(accent.opacity(0.015), 1.0),
-    )
-}
 
 /// 资源管理器可切换的板块；以后加入“搜索”“源代码管理”等独立板块即可。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,17 +184,10 @@ impl SidebarRail {
             .w(px(40.0))
             .h(px(40.0))
             .rounded(theme.radius(Radius::Md))
-            .border_1()
-            .border_color(transparent_black())
-            .when(active, |button| {
-                button
-                    .bg(selected_fill(colors.accent))
-                    .border_color(colors.accent.opacity(0.24))
-            })
+            .when(active, |button| button.bg(colors.active))
             .when(!active, |button| {
                 button.hover(|style| style.bg(colors.hover))
             })
-            .active(|style| style.opacity(0.72))
             .cursor_pointer()
             .tooltip(Tooltip::text(utility.label()))
             .aria_label(utility.label())
@@ -234,17 +217,10 @@ impl SidebarRail {
             .w(px(40.0))
             .h(px(40.0))
             .rounded(theme.radius(Radius::Md))
-            .border_1()
-            .border_color(transparent_black())
-            .when(active, |button| {
-                button
-                    .bg(selected_fill(colors.accent))
-                    .border_color(colors.accent.opacity(0.24))
-            })
+            .when(active, |button| button.bg(colors.active))
             .when(!active, |button| {
                 button.hover(|style| style.bg(colors.hover))
             })
-            .active(|style| style.opacity(0.72))
             .cursor_pointer()
             .tooltip(Tooltip::text(panel.label()))
             .aria_label(panel.label())
@@ -264,7 +240,7 @@ impl RenderOnce for SidebarRail {
         let shadow = cx.theme().elevation(Elevation::Raised);
         let slide = Duration::from_millis(220);
         let stride = px(44.0);
-        let indicator_height = px(24.0);
+        let indicator_height = px(28.0);
         let offset = (f32::from(stride) - f32::from(indicator_height)) / 2.0;
         let state = window.use_keyed_state("sidebar-panel-indicator", cx, |_, _| Indicator {
             selected: self.selected,
@@ -290,15 +266,11 @@ impl RenderOnce for SidebarRail {
         let start_top = from as f32 * f32::from(stride) + offset;
         let indicator = div()
             .absolute()
-            .left(px(0.0))
+            .left(px(1.0))
             .w(px(4.0))
             .h(indicator_height)
             .rounded_full()
-            .bg(linear_gradient(
-                180.0,
-                linear_color_stop(colors.accent, 0.0),
-                linear_color_stop(colors.accent.opacity(0.3), 1.0),
-            ))
+            .bg(colors.accent)
             .shadow(shadow)
             .opacity(if self.open { 1.0 } else { 0.45 });
         let indicator: AnyElement = if generation == 0 || changed.elapsed() >= slide {
@@ -328,17 +300,10 @@ impl RenderOnce for SidebarRail {
             .w(px(40.0))
             .h(px(40.0))
             .rounded(radius)
-            .border_1()
-            .border_color(transparent_black())
-            .when(project_active, |button| {
-                button
-                    .bg(selected_fill(colors.accent))
-                    .border_color(colors.accent.opacity(0.24))
-            })
+            .when(project_active, |button| button.bg(colors.active))
             .when(!project_active, |button| {
                 button.hover(|style| style.bg(colors.hover))
             })
-            .active(|style| style.opacity(0.72))
             .cursor_pointer()
             .tooltip(Tooltip::text("最近项目"))
             .aria_label("最近项目")
