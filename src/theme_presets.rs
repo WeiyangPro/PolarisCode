@@ -7,33 +7,156 @@
 use std::sync::LazyLock;
 
 use ely_gpui_component::theme::{Mix, Mode, Palette, Syntax};
-use gpui::{Hsla, Rgba};
+use gpui::{Hsla, Rgba, SharedString};
+use serde::{Deserialize, Serialize};
 
-use crate::settings::CustomPalette;
-
-/// 跟随系统的 Ely 自动主题。
-pub const AUTO: &str = "ely-auto";
-/// 浅色模式默认主题。
-pub const LIGHT_DEFAULT: &str = "ely-light";
-/// 深色模式默认主题。
-pub const DARK_DEFAULT: &str = "ely-dark";
-/// 自定义浅色主题。
-pub const CUSTOM_LIGHT: &str = "custom-light";
-/// 自定义深色主题。
-pub const CUSTOM_DARK: &str = "custom-dark";
+/// 自定义主题 id 的前缀。
+pub const CUSTOM_PREFIX: &str = "custom-";
+/// Ely 浅色主题 id。
+pub const ELY_LIGHT: &str = "ely-light";
+/// Ely 深色主题 id。
+pub const ELY_DARK: &str = "ely-dark";
+/// 自定义主题的编辑槽位：5 个语义色 + 16 个 ANSI 色。
+pub const CUSTOM_SLOTS: usize = 21;
 
 /// 一套可以直接套到界面上的主题。
 #[derive(Clone)]
 pub struct ThemePreset {
     /// 稳定 id，写进设置文件。
-    pub id: &'static str,
+    pub id: SharedString,
     /// 卡片和菜单里显示的名称。
-    pub name: &'static str,
-    /// 是否用于深色模式。
+    pub name: SharedString,
+    /// 是否用于深色界面。
     pub dark: bool,
     /// 完整的 Ely 界面与语法调色板。
     pub palette: Palette,
 }
+
+/// 用户创建的主题；颜色按 ELYTerminal 的 21 个槽位保存。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomTheme {
+    /// `custom-<数字>`。
+    pub id: String,
+    /// 显示名称。
+    pub name: String,
+    /// 背景。
+    pub background: String,
+    /// 前景。
+    pub foreground: String,
+    /// 光标。
+    pub cursor: String,
+    /// 光标上的文字。
+    pub cursor_text: String,
+    /// 选择背景。
+    pub selection: String,
+    /// ANSI 0–15。
+    pub ansi: [String; 16],
+}
+
+impl CustomTheme {
+    /// 复制 Ely Dark，生成下一个 `custom-N`；`name` 由调用方给。
+    pub fn from_ely_dark(taken: &[Self], name: String) -> Self {
+        let base = find("ely-dark").expect("Ely Dark 是内置主题");
+        let next = taken
+            .iter()
+            .filter_map(|theme| theme.id.strip_prefix(CUSTOM_PREFIX)?.parse::<u32>().ok())
+            .max()
+            .map_or(1, |most| most + 1);
+        Self {
+            id: format!("{CUSTOM_PREFIX}{next}"),
+            name,
+            background: text(base.palette.bg),
+            foreground: text(base.palette.fg),
+            cursor: text(base.palette.focus),
+            cursor_text: text(base.palette.bg),
+            selection: text(base.palette.selection),
+            ansi: base.palette.ansi.map(text),
+        }
+    }
+
+    /// 某个槽位的颜色文本。
+    pub fn slot(&self, slot: usize) -> &str {
+        match slot {
+            0 => &self.background,
+            1 => &self.foreground,
+            2 => &self.cursor,
+            3 => &self.cursor_text,
+            4 => &self.selection,
+            5..CUSTOM_SLOTS => &self.ansi[slot - 5],
+            _ => panic!("自定义主题没有槽位 {slot}"),
+        }
+    }
+
+    /// 某个槽位的颜色；无效时回退到白色。
+    pub fn color(&self, slot: usize) -> Hsla {
+        hex(self.slot(slot)).unwrap_or(Hsla::white())
+    }
+
+    /// 改写某个槽位。
+    pub fn set(&mut self, slot: usize, color: Hsla) {
+        let value = text(color);
+        match slot {
+            0 => self.background = value,
+            1 => self.foreground = value,
+            2 => self.cursor = value,
+            3 => self.cursor_text = value,
+            4 => self.selection = value,
+            5..CUSTOM_SLOTS => self.ansi[slot - 5] = value,
+            _ => panic!("自定义主题没有槽位 {slot}"),
+        }
+    }
+
+    /// 解析成可用于卡片和界面的主题；颜色不合法时返回 `None`。
+    pub fn preset(&self) -> Option<ThemePreset> {
+        if !self.id.starts_with(CUSTOM_PREFIX) || self.name.trim().is_empty() {
+            return None;
+        }
+        let mut ansi = [Hsla::default(); 16];
+        for (index, color) in ansi.iter_mut().enumerate() {
+            *color = hex(self.slot(5 + index)).ok()?;
+        }
+        let colors = TerminalColors {
+            background: hex(self.slot(0)).ok()?,
+            foreground: hex(self.slot(1)).ok()?,
+            cursor: hex(self.slot(2)).ok()?,
+            selection: hex(self.slot(4)).ok()?,
+            ansi,
+        };
+        let dark = colors.background.l < 0.5;
+        Some(ThemePreset {
+            id: SharedString::from(self.id.clone()),
+            name: SharedString::from(self.name.clone()),
+            dark,
+            palette: build_palette(&colors),
+        })
+    }
+}
+
+/// 自定义主题槽位的中文名。
+pub const CUSTOM_SLOT_NAMES: [&str; CUSTOM_SLOTS] = [
+    "背景",
+    "前景",
+    "光标",
+    "光标文字",
+    "选择背景",
+    "ANSI 0",
+    "ANSI 1",
+    "ANSI 2",
+    "ANSI 3",
+    "ANSI 4",
+    "ANSI 5",
+    "ANSI 6",
+    "ANSI 7",
+    "ANSI 8",
+    "ANSI 9",
+    "ANSI 10",
+    "ANSI 11",
+    "ANSI 12",
+    "ANSI 13",
+    "ANSI 14",
+    "ANSI 15",
+];
 
 /// 主题文件的清单：id、显示名、内嵌文本。
 const FILES: [(&str, &str, &str); 12] = [
@@ -98,14 +221,14 @@ const FILES: [(&str, &str, &str); 12] = [
 static THEMES: LazyLock<Vec<ThemePreset>> = LazyLock::new(|| {
     let mut themes = vec![
         ThemePreset {
-            id: LIGHT_DEFAULT,
-            name: "Ely Light",
+            id: SharedString::new_static(ELY_LIGHT),
+            name: "Ely Light".into(),
             dark: false,
             palette: Palette::light(false),
         },
         ThemePreset {
-            id: DARK_DEFAULT,
-            name: "Ely Dark",
+            id: SharedString::new_static(ELY_DARK),
+            name: "Ely Dark".into(),
             dark: true,
             palette: Palette::dark(false),
         },
@@ -113,8 +236,8 @@ static THEMES: LazyLock<Vec<ThemePreset>> = LazyLock::new(|| {
     themes.extend(FILES.iter().map(|(id, name, text)| {
         let colors = parse(text).unwrap_or_else(|error| panic!("内置主题 {id}：{error}"));
         ThemePreset {
-            id,
-            name,
+            id: SharedString::new_static(id),
+            name: (*name).into(),
             dark: colors.background.l < 0.5,
             palette: build_palette(&colors),
         }
@@ -127,76 +250,40 @@ pub fn all() -> &'static [ThemePreset] {
     &THEMES
 }
 
-/// 按 id 找预设主题。
+/// 按 id 找内置主题。
 pub fn find(id: &str) -> Option<&'static ThemePreset> {
-    all().iter().find(|theme| theme.id == id)
+    all().iter().find(|theme| theme.id.as_ref() == id)
+}
+
+/// 按 id 找内置或自定义主题。
+pub fn find_any(id: &str, custom: &[CustomTheme]) -> Option<ThemePreset> {
+    find(id)
+        .cloned()
+        .or_else(|| custom.iter().find(|theme| theme.id == id)?.preset())
+}
+
+/// 系统外观决定是否使用单独的深色主题；否则使用主主题。
+pub fn chosen<'a>(theme: &'a str, dark_theme: Option<&'a str>, system: Mode) -> &'a str {
+    match (dark_theme, system) {
+        (Some(dark), Mode::Dark) => dark,
+        _ => theme,
+    }
+}
+
+/// 主题自身的明暗。
+pub fn mode_of(theme: &ThemePreset) -> Mode {
+    if theme.dark { Mode::Dark } else { Mode::Light }
+}
+
+/// 主题 id 是否已知且可解析。
+pub fn valid(id: &str, custom: &[CustomTheme]) -> bool {
+    find(id).is_some()
+        || custom
+            .iter()
+            .any(|theme| theme.id == id && theme.preset().is_some())
 }
 
 /// 某一模式的 Ely 基准调色板。
-pub fn base(mode: Mode) -> Palette {
-    match mode {
-        Mode::Light => Palette::light(false),
-        Mode::Dark => Palette::dark(false),
-    }
-}
-
-/// 主题自身的明暗；自动主题取系统外观。
-pub fn mode_of(id: &str, system: Mode) -> Mode {
-    match id {
-        AUTO => system,
-        CUSTOM_LIGHT => Mode::Light,
-        CUSTOM_DARK => Mode::Dark,
-        _ => match find(id) {
-            Some(theme) if theme.dark => Mode::Dark,
-            Some(_) => Mode::Light,
-            None => system,
-        },
-    }
-}
-
-/// 解析设置里保存的主题 id，得到应使用的模式与完整调色板。
-///
-/// `ely-auto` 跟随系统并使用 Ely 对应浅色/深色调色板；`custom-light` /
-/// `custom-dark` 使用保存的自定义主色。无效 id 回退到 Ely 自动主题。
-pub fn resolve(
-    id: &str,
-    system: Mode,
-    custom_light: Option<&CustomPalette>,
-    custom_dark: Option<&CustomPalette>,
-) -> (Mode, Palette) {
-    match id {
-        AUTO => (system, base(system)),
-        CUSTOM_LIGHT => {
-            let base = base(Mode::Light);
-            let palette = match custom_light {
-                Some(custom) => custom.apply(base),
-                None => base,
-            };
-            (Mode::Light, palette)
-        }
-        CUSTOM_DARK => {
-            let base = base(Mode::Dark);
-            let palette = match custom_dark {
-                Some(custom) => custom.apply(base),
-                None => base,
-            };
-            (Mode::Dark, palette)
-        }
-        _ => match find(id) {
-            Some(theme) => (
-                if theme.dark { Mode::Dark } else { Mode::Light },
-                theme.palette.clone(),
-            ),
-            None => (system, base(system)),
-        },
-    }
-}
-
-/// 主题 id 是否有效；自动主题与两个自定义槽总是有效。
-pub fn valid(id: &str) -> bool {
-    matches!(id, AUTO | CUSTOM_LIGHT | CUSTOM_DARK) || find(id).is_some()
-}
-
 struct TerminalColors {
     background: Hsla,
     foreground: Hsla,
@@ -268,6 +355,17 @@ fn hex(text: &str) -> Result<Hsla, String> {
         a: 1.0,
     }
     .into())
+}
+
+fn text(color: Hsla) -> String {
+    let rgba = color.to_rgb();
+    let byte = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        byte(rgba.r),
+        byte(rgba.g),
+        byte(rgba.b)
+    )
 }
 
 fn build_palette(colors: &TerminalColors) -> Palette {
@@ -349,60 +447,55 @@ fn build_palette(colors: &TerminalColors) -> Palette {
 
 #[cfg(test)]
 mod tests {
-    use super::{AUTO, CUSTOM_DARK, CUSTOM_LIGHT, all, base, find, mode_of, resolve, valid};
-    use ely_gpui_component::theme::{Mode, Palette};
+    use super::{
+        CUSTOM_SLOTS, CustomTheme, ELY_DARK, ELY_LIGHT, all, chosen, find, find_any, mode_of, valid,
+    };
+    use ely_gpui_component::theme::Mode;
     use std::collections::BTreeSet;
 
     #[test]
     fn every_preset_has_a_unique_id_and_a_face() {
-        let ids: BTreeSet<_> = all().iter().map(|theme| theme.id).collect();
+        let ids: BTreeSet<_> = all().iter().map(|theme| theme.id.to_string()).collect();
         assert_eq!(ids.len(), all().len());
         assert!(all().iter().any(|theme| theme.dark));
         assert!(all().iter().any(|theme| !theme.dark));
         for theme in all() {
             assert_ne!(theme.palette.bg, theme.palette.fg, "{}", theme.id);
             assert!(theme.palette.syntax.keyword.a > 0.0);
-            assert!(valid(theme.id), "{}", theme.id);
+            assert!(valid(theme.id.as_ref(), &[]), "{}", theme.id);
         }
     }
 
     #[test]
-    fn the_auto_theme_follows_the_system() {
-        assert!(find(super::LIGHT_DEFAULT).is_some_and(|theme| !theme.dark));
-        assert!(find(super::DARK_DEFAULT).is_some_and(|theme| theme.dark));
-        assert_eq!(mode_of(AUTO, Mode::Light), Mode::Light);
-        assert_eq!(mode_of(AUTO, Mode::Dark), Mode::Dark);
-        assert_eq!(
-            resolve(AUTO, Mode::Dark, None, None),
-            (Mode::Dark, Palette::dark(false))
-        );
-        assert_eq!(
-            resolve(AUTO, Mode::Light, None, None),
-            (Mode::Light, Palette::light(false))
-        );
+    fn the_separate_dark_slot_is_chosen_by_the_system() {
+        assert!(find(ELY_LIGHT).is_some_and(|theme| !theme.dark));
+        assert!(find(ELY_DARK).is_some_and(|theme| theme.dark));
+        assert_eq!(chosen(ELY_LIGHT, None, Mode::Dark), ELY_LIGHT);
+        assert_eq!(chosen(ELY_LIGHT, Some(ELY_DARK), Mode::Dark), ELY_DARK);
+        assert_eq!(chosen(ELY_LIGHT, Some(ELY_DARK), Mode::Light), ELY_LIGHT);
+        assert_eq!(mode_of(find(ELY_DARK).expect("深色")), Mode::Dark);
+        assert_eq!(mode_of(find(ELY_LIGHT).expect("浅色")), Mode::Light);
     }
 
     #[test]
-    fn a_preset_determines_its_own_mode() {
-        assert_eq!(mode_of(super::DARK_DEFAULT, Mode::Light), Mode::Dark);
-        assert_eq!(mode_of("catppuccin-mocha", Mode::Light), Mode::Dark);
-        assert_eq!(mode_of("catppuccin-latte", Mode::Dark), Mode::Light);
-        assert!(!valid("not-a-theme"));
-        let (mode, palette) = resolve(super::DARK_DEFAULT, Mode::Light, None, None);
-        assert_eq!(mode, Mode::Dark);
-        assert_eq!(palette.bg, base(Mode::Dark).bg);
-    }
-
-    #[test]
-    fn a_custom_palette_overrides_its_base() {
-        let mut custom = crate::settings::CustomPalette::from_palette(&Palette::light(false));
-        custom.bg = "#123456".to_string();
-        let (mode, palette) = resolve(CUSTOM_LIGHT, Mode::Dark, Some(&custom), None);
-        assert_eq!(mode, Mode::Light);
-        assert_eq!(palette.bg, super::hex("#123456").expect("颜色可解析"));
-        assert!(valid(CUSTOM_DARK));
-        let (mode, palette) = resolve(CUSTOM_DARK, Mode::Light, None, None);
-        assert_eq!(mode, Mode::Dark);
-        assert_eq!(palette.bg, Palette::dark(false).bg);
+    fn a_custom_theme_has_all_of_ely_terminal_s_slots() {
+        let mut custom = CustomTheme::from_ely_dark(&[], "自定义主题 1".to_string());
+        assert_eq!(custom.id, "custom-1");
+        assert_eq!(custom.slot(0), custom.background.as_str());
+        assert_eq!(custom.slot(CUSTOM_SLOTS - 1), custom.ansi[15].as_str());
+        custom.set(0, super::hex("#123456").expect("颜色"));
+        assert_eq!(custom.slot(0), "#123456");
+        let preset = custom.preset().expect("主题可解析");
+        assert_eq!(preset.name.as_ref(), "自定义主题 1");
+        assert!(valid(&custom.id, std::slice::from_ref(&custom)));
+        assert_eq!(
+            find_any(&custom.id, std::slice::from_ref(&custom))
+                .expect("找得到")
+                .palette
+                .bg,
+            super::hex("#123456").expect("颜色")
+        );
+        let next = CustomTheme::from_ely_dark(std::slice::from_ref(&custom), "二".to_string());
+        assert_eq!(next.id, "custom-2");
     }
 }

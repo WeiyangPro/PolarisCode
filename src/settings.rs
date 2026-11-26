@@ -3,9 +3,9 @@
 
 use std::path::PathBuf;
 
-use ely_gpui_component::theme::{Density, Palette};
-use gpui::{Hsla, rgb};
 use serde::{Deserialize, Serialize};
+
+use crate::theme_presets::{CustomTheme, ELY_DARK, valid};
 
 /// 界面字号档位，单位为 px；与 ELYTerminal 的界面字号范围一致。
 pub const UI_FONT_SIZES: [f32; 5] = [12.0, 13.0, 14.0, 15.0, 16.0];
@@ -31,184 +31,6 @@ fn nearest(value: f32, choices: &[f32]) -> f32 {
         .unwrap_or(value)
 }
 
-/// 保存下来的界面密度；与 Ely 的 `Density` 一一对应。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemeDensity {
-    /// 控件更紧凑。
-    Compact,
-    /// Ely 默认密度。
-    #[default]
-    Standard,
-    /// 控件更宽松。
-    Comfortable,
-}
-
-impl ThemeDensity {
-    /// 转成 Ely 主题使用的密度。
-    pub fn density(self) -> Density {
-        match self {
-            Self::Compact => Density::Compact,
-            Self::Standard => Density::Standard,
-            Self::Comfortable => Density::Comfortable,
-        }
-    }
-}
-
-/// 用户自定义主题里保存的主色。
-///
-/// 只保存 ThemeEditor 暴露的 12 个颜色；其余语法色、图表色仍取 Ely 对应模式的
-/// 调色板。颜色用 `#rrggbb` 保存，便于直接阅读和手工编辑。
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct CustomPalette {
-    /// 窗口底色。
-    pub bg: String,
-    /// 卡片、输入框的底色。
-    pub surface: String,
-    /// 分隔线。
-    pub border: String,
-    /// 正文颜色。
-    pub fg: String,
-    /// 次级文字。
-    pub fg_muted: String,
-    /// 强调色。
-    pub accent: String,
-    /// 强调色上的文字。
-    pub on_accent: String,
-    /// 焦点环。
-    pub focus: String,
-    /// 链接。
-    pub link: String,
-    /// 成功。
-    pub success: String,
-    /// 警告。
-    pub warning: String,
-    /// 危险。
-    pub danger: String,
-}
-
-impl Default for CustomPalette {
-    fn default() -> Self {
-        Self::from_palette(&Palette::dark(false))
-    }
-}
-
-fn hex_of(color: Hsla) -> String {
-    let rgb = color.to_rgb();
-    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
-    format!(
-        "#{:02x}{:02x}{:02x}",
-        channel(rgb.r),
-        channel(rgb.g),
-        channel(rgb.b)
-    )
-}
-
-fn color_of(hex: &str, fallback: Hsla) -> Hsla {
-    let hex = hex.trim().trim_start_matches('#');
-    if hex.len() != 6 {
-        return fallback;
-    }
-    let Ok(value) = u32::from_str_radix(hex, 16) else {
-        return fallback;
-    };
-    rgb(value).into()
-}
-
-impl CustomPalette {
-    /// ThemeEditor 暴露的 12 个主色的中文名，按字段顺序排列。
-    pub const SLOT_NAMES: [&'static str; 12] = [
-        "背景",
-        "卡片",
-        "分隔线",
-        "正文",
-        "次级文字",
-        "强调色",
-        "强调色文字",
-        "焦点",
-        "链接",
-        "成功",
-        "警告",
-        "危险",
-    ];
-
-    /// 从当前调色板取出 ThemeEditor 编辑的那 12 个颜色。
-    pub fn from_palette(palette: &Palette) -> Self {
-        Self {
-            bg: hex_of(palette.bg),
-            surface: hex_of(palette.surface),
-            border: hex_of(palette.border),
-            fg: hex_of(palette.fg),
-            fg_muted: hex_of(palette.fg_muted),
-            accent: hex_of(palette.accent),
-            on_accent: hex_of(palette.on_accent),
-            focus: hex_of(palette.focus),
-            link: hex_of(palette.link),
-            success: hex_of(palette.success),
-            warning: hex_of(palette.warning),
-            danger: hex_of(palette.danger),
-        }
-    }
-
-    /// 第 `slot` 个主色；越界时取强调色。
-    pub fn slot(&self, slot: usize) -> Hsla {
-        let fallback = color_of(&self.accent, Hsla::white());
-        match slot {
-            0 => color_of(&self.bg, fallback),
-            1 => color_of(&self.surface, fallback),
-            2 => color_of(&self.border, fallback),
-            3 => color_of(&self.fg, fallback),
-            4 => color_of(&self.fg_muted, fallback),
-            5 => color_of(&self.accent, fallback),
-            6 => color_of(&self.on_accent, fallback),
-            7 => color_of(&self.focus, fallback),
-            8 => color_of(&self.link, fallback),
-            9 => color_of(&self.success, fallback),
-            10 => color_of(&self.warning, fallback),
-            11 => color_of(&self.danger, fallback),
-            _ => fallback,
-        }
-    }
-
-    /// 改写第 `slot` 个主色；越界时忽略。
-    pub fn set_slot(&mut self, slot: usize, color: Hsla) {
-        let value = hex_of(color);
-        match slot {
-            0 => self.bg = value,
-            1 => self.surface = value,
-            2 => self.border = value,
-            3 => self.fg = value,
-            4 => self.fg_muted = value,
-            5 => self.accent = value,
-            6 => self.on_accent = value,
-            7 => self.focus = value,
-            8 => self.link = value,
-            9 => self.success = value,
-            10 => self.warning = value,
-            11 => self.danger = value,
-            _ => {}
-        }
-    }
-
-    /// 把保存的颜色覆盖到 `base` 上；无效的十六进制值保留 `base` 的原色。
-    pub fn apply(&self, mut base: Palette) -> Palette {
-        base.bg = color_of(&self.bg, base.bg);
-        base.surface = color_of(&self.surface, base.surface);
-        base.border = color_of(&self.border, base.border);
-        base.fg = color_of(&self.fg, base.fg);
-        base.fg_muted = color_of(&self.fg_muted, base.fg_muted);
-        base.accent = color_of(&self.accent, base.accent);
-        base.on_accent = color_of(&self.on_accent, base.on_accent);
-        base.focus = color_of(&self.focus, base.focus);
-        base.link = color_of(&self.link, base.link);
-        base.success = color_of(&self.success, base.success);
-        base.warning = color_of(&self.warning, base.warning);
-        base.danger = color_of(&self.danger, base.danger);
-        base
-    }
-}
-
 /// 在多次运行之间保留的所有内容。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -229,12 +51,12 @@ pub struct Settings {
     pub background_image: Option<String>,
     /// 背景图片与半透明面板的透明度，0.2–1.0。
     pub background_opacity: f32,
-    /// 浅色模式的自定义主色。
-    pub custom_light: Option<CustomPalette>,
-    /// 深色模式的自定义主色。
-    pub custom_dark: Option<CustomPalette>,
-    /// 当前主题 id；`ely-auto` 跟随系统，`custom-light` / `custom-dark` 使用自定义色。
-    pub theme_id: String,
+    /// 主主题 id；打开单独的深色主题时用于系统浅色外观。
+    pub theme: String,
+    /// 单独的深色主题 id；`None` 表示系统深色时也用主主题。
+    pub dark_theme: Option<String>,
+    /// 用户用 Ely Terminal 方式创建的主题。
+    pub custom_themes: Vec<CustomTheme>,
     /// 是否启用 LSP。
     pub lsp_enabled: bool,
     /// LSP 服务器命令；空时使用 rust-analyzer。
@@ -245,14 +67,6 @@ pub struct Settings {
     pub cursor_glide: bool,
     /// 滚轮是否使用缓动滚动。
     pub smooth_scroll: bool,
-    /// 主题编辑器的界面密度。
-    pub ui_density: ThemeDensity,
-    /// 主题编辑器的圆角缩放。
-    pub ui_radius_scale: f32,
-    /// 是否开启高对比度。
-    pub ui_high_contrast: bool,
-    /// 是否减少动效。
-    pub ui_reduced_motion: bool,
     /// 上次打开的文件夹，为路径形式。
     pub last_folder: Option<String>,
     /// 最近打开的文件，最新的在前，为绝对路径。
@@ -270,18 +84,14 @@ impl Default for Settings {
             mono_font: None,
             background_image: None,
             background_opacity: 0.88,
-            custom_light: None,
-            custom_dark: None,
-            theme_id: "ely-auto".to_string(),
+            theme: ELY_DARK.to_string(),
+            dark_theme: None,
+            custom_themes: Vec::new(),
             lsp_enabled: true,
             lsp_command: "rust-analyzer".to_string(),
             cursor_trail: true,
             cursor_glide: true,
             smooth_scroll: true,
-            ui_density: ThemeDensity::Standard,
-            ui_radius_scale: 1.0,
-            ui_high_contrast: false,
-            ui_reduced_motion: false,
             last_folder: None,
             recent_files: Vec::new(),
         }
@@ -312,16 +122,19 @@ pub fn config_path() -> Option<PathBuf> {
 impl Settings {
     /// 修正旧设置或手改设置里的越界值，避免把无效主题/尺寸带进渲染。
     pub fn normalize(&mut self) {
-        if self.theme_id.trim().is_empty()
-            || (self.theme_id == "custom-light" && self.custom_light.is_none())
-            || (self.theme_id == "custom-dark" && self.custom_dark.is_none())
+        if self.theme.trim().is_empty() || !valid(&self.theme, &self.custom_themes) {
+            self.theme = ELY_DARK.to_string();
+        }
+        if self
+            .dark_theme
+            .as_deref()
+            .is_some_and(|id| !valid(id, &self.custom_themes))
         {
-            self.theme_id = "ely-auto".to_string();
+            self.dark_theme = None;
         }
         self.editor_font_px = nearest(self.editor_font_px, &EDITOR_FONT_SIZES);
         self.ui_font_px = nearest(self.ui_font_px, &UI_FONT_SIZES);
         self.background_opacity = self.background_opacity.clamp(0.2, 1.0);
-        self.ui_radius_scale = self.ui_radius_scale.clamp(0.0, 2.0);
     }
 }
 
@@ -379,17 +192,10 @@ pub fn save(settings: &Settings) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CustomPalette, Settings};
-    use ely_gpui_component::theme::Palette;
-    use gpui::Hsla;
-
-    fn close(a: Hsla, b: Hsla) -> bool {
-        let (a, b) = (a.to_rgb(), b.to_rgb());
-        (a.r - b.r).abs() < 0.01 && (a.g - b.g).abs() < 0.01 && (a.b - b.b).abs() < 0.01
-    }
+    use super::Settings;
 
     #[test]
-    fn defaults_are_a_system_theme_with_glass_and_no_folder() {
+    fn defaults_are_a_dark_ely_theme_with_glass_and_no_folder() {
         let settings = Settings::default();
         assert!(settings.glass);
         assert!(settings.sidebar);
@@ -399,18 +205,14 @@ mod tests {
         assert!(settings.background_image.is_none());
         assert!(settings.ui_font.is_none());
         assert!(settings.mono_font.is_none());
-        assert!(settings.custom_light.is_none());
-        assert!(settings.custom_dark.is_none());
+        assert_eq!(settings.theme, "ely-dark");
+        assert!(settings.dark_theme.is_none());
+        assert!(settings.custom_themes.is_empty());
         assert!(settings.lsp_enabled);
         assert_eq!(settings.lsp_command, "rust-analyzer");
         assert!(settings.cursor_trail);
         assert!(settings.cursor_glide);
         assert!(settings.smooth_scroll);
-        assert_eq!(settings.theme_id, "ely-auto");
-        assert_eq!(settings.ui_density, super::ThemeDensity::Standard);
-        assert!((settings.ui_radius_scale - 1.0).abs() < f32::EPSILON);
-        assert!(!settings.ui_high_contrast);
-        assert!(!settings.ui_reduced_motion);
         assert!(settings.last_folder.is_none());
         assert!(settings.recent_files.is_empty());
     }
@@ -425,21 +227,21 @@ mod tests {
     }
 
     #[test]
-    fn broken_theme_slots_and_font_sizes_are_normalized() {
+    fn broken_theme_ids_and_font_sizes_are_normalized() {
         let mut settings = Settings {
-            theme_id: "custom-light".to_string(),
+            theme: "not-a-theme".to_string(),
+            dark_theme: Some("also-missing".to_string()),
             editor_font_px: 99.0,
             ui_font_px: 0.1,
             background_opacity: -1.0,
-            ui_radius_scale: 5.0,
             ..Settings::default()
         };
         settings.normalize();
-        assert_eq!(settings.theme_id, "ely-auto");
+        assert_eq!(settings.theme, "ely-dark");
+        assert!(settings.dark_theme.is_none());
         assert!((settings.editor_font_px - 24.0).abs() < f32::EPSILON);
         assert!((settings.ui_font_px - 12.0).abs() < f32::EPSILON);
         assert!((settings.background_opacity - 0.2).abs() < f32::EPSILON);
-        assert!((settings.ui_radius_scale - 2.0).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -453,36 +255,5 @@ mod tests {
         let back: Settings = serde_json::from_str(&text).expect("JSON reads");
         assert_eq!(back.editor_font_px, 16.0);
         assert_eq!(back.ui_font_px, 15.0);
-    }
-
-    #[test]
-    fn a_custom_palette_keeps_the_main_colors() {
-        let palette = Palette::dark(false);
-        let saved = CustomPalette::from_palette(&palette);
-        let restored = saved.apply(Palette::light(false));
-        assert!(close(restored.bg, palette.bg));
-        assert!(close(restored.surface, palette.surface));
-        assert!(close(restored.accent, palette.accent));
-        assert!(close(restored.danger, palette.danger));
-    }
-
-    #[test]
-    fn a_custom_palette_writes_each_slot_back() {
-        let mut saved = CustomPalette::from_palette(&Palette::light(false));
-        let red = gpui::rgb(0xff0000).into();
-        for slot in 0..CustomPalette::SLOT_NAMES.len() {
-            saved.set_slot(slot, red);
-            assert!(close(saved.slot(slot), red), "slot {slot}");
-        }
-        assert!(!CustomPalette::SLOT_NAMES[0].is_empty());
-    }
-
-    #[test]
-    fn a_broken_color_keeps_the_base() {
-        let mut saved = CustomPalette::default();
-        saved.bg = "not-a-color".into();
-        let base = Palette::dark(false);
-        let restored = saved.apply(base.clone());
-        assert!(close(restored.bg, base.bg));
     }
 }
