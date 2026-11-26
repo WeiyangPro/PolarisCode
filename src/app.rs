@@ -6,6 +6,10 @@ use std::{
     collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -19,6 +23,7 @@ use ely_gpui_component::{
         FontPicker, Highlight, InputEvent, Slider, TextInput, code_highlights_with,
         json_highlights, syntax_of,
     },
+    layout::Scrollbar,
     motion,
     navigation::{Command, CommandPalette, EditorTab, EditorTabs, QuickOpen},
     primitives::{Backdrop, FocusScope, Icon, IconName, Severity, file_icon},
@@ -29,9 +34,10 @@ use ely_gpui_component::{
     },
 };
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
-    Focusable, FontWeight, KeyBinding, MouseButton, ObjectFit, Render, SharedString, Subscription,
-    Window, WindowBackgroundAppearance, actions, div, img, prelude::*, px,
+    Animation, AnimationExt, AnyElement, App, AppContext as _, Axis, Context, DispatchPhase,
+    Entity, FocusHandle, Focusable, FontWeight, KeyBinding, MouseButton, ObjectFit, Render,
+    ScrollEvent, ScrollHandle, SharedString, Subscription, Window, WindowBackgroundAppearance,
+    actions, canvas, div, img, point, prelude::*, px,
 };
 use serde_json::Value;
 
@@ -212,11 +218,13 @@ struct TrailPoint {
     line: usize,
 }
 
-/// 一次光标换行/远距离移动的拖尾动画。
+/// 一次光标移动的拖尾动画。
 struct CursorTrail {
     from: TrailPoint,
     to: TrailPoint,
     generation: u64,
+    /// 是否跨越了不同的行。
+    line_change: bool,
 }
 
 /// 文件内查找/替换的状态与输入框。
@@ -337,6 +345,8 @@ pub struct ElyCodeApp {
     cursor_trail: Option<CursorTrail>,
     trail_last: Option<TrailPoint>,
     trail_generation: u64,
+    /// 平滑滚动的代号；新的滚轮事件会让旧动画停止。
+    scroll_epoch: Arc<AtomicU64>,
     /// 下一次渲染是否应把焦点还给活动编辑器。
     pending_focus: bool,
     notice: Option<Notice>,
@@ -404,6 +414,7 @@ impl ElyCodeApp {
             cursor_trail: None,
             trail_last: None,
             trail_generation: 0,
+            scroll_epoch: Arc::new(AtomicU64::new(0)),
             pending_focus: false,
             notice: None,
             notice_serial: 0,
@@ -489,6 +500,7 @@ impl ElyCodeApp {
             }
             return;
         }
+        self.scroll_epoch.fetch_add(1, Ordering::Relaxed);
         self.files = files::scan_files(&root)
             .into_iter()
             .map(SharedString::from)
@@ -591,7 +603,6 @@ impl ElyCodeApp {
                 .language(label)
                 .line_numbers(LineNumbers::Absolute)
                 .tab_size(4)
-                .minimap()
                 .sticky_scroll()
                 .rainbow_brackets();
             editor = if is_json {
@@ -668,7 +679,7 @@ impl ElyCodeApp {
         (changed, moved)
     }
 
-    /// 记录光标在窗口里的近似位置；换行或远距离移动时生成一段拖尾动画。
+    /// 记录光标在窗口里的近似位置；邻近移动时生成一段拖尾动画，远距离跳转只更新起点。
     fn capture_caret(
         &mut self,
         position: (usize, usize),
@@ -691,19 +702,32 @@ impl ElyCodeApp {
             return;
         };
         let moved_line = previous.line != point.line;
-        let moved_far = (previous.x - point.x).abs() > f32::from(metrics.advance).max(1.0) * 4.0;
-        let moved = (previous.x - point.x).abs() + (previous.y - point.y).abs() > 1.0;
-        if animate && moved && (moved_line || moved_far) {
+        let moved = (previous.x - point.x).abs() + (previous.y - point.y).abs() > 0.5;
+        // 远距离点击/跳转不做拖尾，免得画出一条横跨大半屏的斜线。
+        let near = point.line.abs_diff(previous.line) <= 8 && (previous.x - point.x).abs() <= 480.0;
+        if animate && moved && near {
             self.trail_generation += 1;
             let generation = self.trail_generation;
+            log::debug!(
+                "光标拖尾：({:.1}, {:.1}) -> ({:.1}, {:.1})，换行={moved_line}",
+                previous.x,
+                previous.y,
+                point.x,
+                point.y
+            );
             self.cursor_trail = Some(CursorTrail {
                 from: previous,
                 to: point,
                 generation,
+                line_change: moved_line,
             });
-            let duration = motion::duration(Duration::from_millis(170), cx);
+            let duration = motion::duration(
+                Duration::from_millis(if moved_line { 240 } else { 150 }),
+                cx,
+            );
+            let clear_after = duration + Duration::from_millis(120);
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(duration).await;
+                cx.background_executor().timer(clear_after).await;
                 let _ = this.update(cx, |this, cx| {
                     if this
                         .cursor_trail
@@ -716,21 +740,74 @@ impl ElyCodeApp {
                 });
             })
             .detach();
-        } else if !animate {
+        } else if !animate || !near {
             self.cursor_trail = None;
         }
     }
 
-    /// 光标拖尾的两层光晕：旧位置淡出，新位置滑入。
+    /// 光标拖尾：旧位置淡出，慢速光晕追尾，快速光晕滑入，目标位置闪一下。
     fn cursor_trail_element(&self, cx: &App) -> Option<AnyElement> {
         if !self.settings.cursor_trail || cx.theme().reduced_motion {
             return None;
         }
         let trail = self.cursor_trail.as_ref()?;
-        let (from, to, generation) = (trail.from, trail.to, trail.generation);
-        let duration = motion::duration(Duration::from_millis(170), cx);
+        let (from, to, generation, line_change) =
+            (trail.from, trail.to, trail.generation, trail.line_change);
+        let duration = motion::duration(
+            Duration::from_millis(if line_change { 240 } else { 150 }),
+            cx,
+        );
+        let fade_duration = duration + Duration::from_millis(80);
         let color = cx.theme().colors.focus;
+        let x_at = move |t: f32| from.x + (to.x - from.x) * t;
         let old = div()
+            .absolute()
+            .left(px(from.x))
+            .top(px(from.y))
+            .w(px(5.0))
+            .h(px(from.height))
+            .rounded_full()
+            .bg(color.opacity(0.3))
+            .with_animation(
+                ("cursor-old", generation),
+                Animation::new(fade_duration).with_easing(motion::ease_out_cubic),
+                move |bar, t| bar.opacity(0.3 * (1.0 - t)),
+            );
+        let tail_linear = div()
+            .absolute()
+            .left(px(from.x))
+            .top(px(from.y))
+            .w(px(4.0))
+            .h(px(from.height))
+            .rounded_full()
+            .bg(color.opacity(0.35))
+            .with_animation(
+                ("cursor-trail-linear", generation),
+                Animation::new(duration).with_easing(|t| t),
+                move |bar, t| {
+                    bar.left(px(x_at(t)))
+                        .top(px(from.y + (to.y - from.y) * t))
+                        .opacity(0.35 * (1.0 - t))
+                },
+            );
+        let tail_slow = div()
+            .absolute()
+            .left(px(from.x))
+            .top(px(from.y))
+            .w(px(5.0))
+            .h(px(from.height))
+            .rounded_full()
+            .bg(color.opacity(0.25))
+            .with_animation(
+                ("cursor-trail-slow", generation),
+                Animation::new(duration).with_easing(move |t| t * t),
+                move |bar, t| {
+                    bar.left(px(x_at(t)))
+                        .top(px(from.y + (to.y - from.y) * t))
+                        .opacity(0.22 * (1.0 - t))
+                },
+            );
+        let tail_late = div()
             .absolute()
             .left(px(from.x))
             .top(px(from.y))
@@ -739,26 +816,43 @@ impl ElyCodeApp {
             .rounded_full()
             .bg(color.opacity(0.18))
             .with_animation(
-                ("cursor-old", generation),
-                Animation::new(duration).with_easing(motion::ease_out_cubic),
-                move |bar, t| bar.opacity(0.35 * (1.0 - t)),
+                ("cursor-trail-late", generation),
+                Animation::new(duration).with_easing(move |t| t * t * t),
+                move |bar, t| {
+                    bar.left(px(x_at(t)))
+                        .top(px(from.y + (to.y - from.y) * t))
+                        .opacity(0.14 * (1.0 - t))
+                },
             );
-        let moving = div()
+        let fast = div()
             .absolute()
             .left(px(from.x))
             .top(px(from.y))
-            .w(px(3.0))
+            .w(px(4.0))
             .h(px(from.height))
             .rounded_full()
-            .bg(color.opacity(0.5))
+            .bg(color.opacity(0.9))
             .with_animation(
                 ("cursor-trail", generation),
                 Animation::new(duration).with_easing(motion::ease_out_cubic),
                 move |bar, t| {
-                    bar.left(px(from.x + (to.x - from.x) * t))
+                    bar.left(px(x_at(t)))
                         .top(px(from.y + (to.y - from.y) * t))
-                        .opacity(0.5 * (1.0 - t))
+                        .opacity(0.9 * (1.0 - t * t))
                 },
+            );
+        let landing = div()
+            .absolute()
+            .left(px(to.x))
+            .top(px(to.y))
+            .w(px(6.0))
+            .h(px(to.height))
+            .rounded_full()
+            .bg(color.opacity(0.4))
+            .with_animation(
+                ("cursor-landing", generation),
+                Animation::new(fade_duration).with_easing(motion::ease_out_cubic),
+                move |bar, t| bar.opacity(0.3 * (1.0 - t)),
             );
         Some(
             div()
@@ -766,7 +860,14 @@ impl ElyCodeApp {
                 .top_0()
                 .left_0()
                 .size_full()
-                .children([old.into_any_element(), moving.into_any_element()])
+                .children([
+                    old.into_any_element(),
+                    tail_linear.into_any_element(),
+                    tail_slow.into_any_element(),
+                    tail_late.into_any_element(),
+                    fast.into_any_element(),
+                    landing.into_any_element(),
+                ])
                 .into_any_element(),
         )
     }
@@ -901,7 +1002,6 @@ impl ElyCodeApp {
                 .language("Plain Text")
                 .line_numbers(LineNumbers::Absolute)
                 .tab_size(4)
-                .minimap()
                 .sticky_scroll()
                 .rainbow_brackets()
                 .highlighter(no_highlights);
@@ -933,12 +1033,11 @@ impl ElyCodeApp {
             return;
         }
         self.active = Some(ix);
-        let (position, metrics, top_line) = {
-            let editor = self.docs[ix].editor.read(cx);
-            (editor.position(), editor.metrics(), editor.top_line())
-        };
-        self.cursor = position;
-        self.capture_caret(position, metrics, top_line, false, cx);
+        self.scroll_epoch.fetch_add(1, Ordering::Relaxed);
+        self.cursor = self.docs[ix].editor.read(cx).position();
+        // 切标签/首次布局时度量还不可靠；先不留下拖尾起点，等真正移动光标再记录。
+        self.cursor_trail = None;
+        self.trail_last = None;
         let focus = self.docs[ix].editor.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
     }
@@ -974,6 +1073,7 @@ impl ElyCodeApp {
     }
 
     fn close_now(&mut self, ix: usize, window: Option<&mut Window>, cx: &mut Context<Self>) {
+        self.scroll_epoch.fetch_add(1, Ordering::Relaxed);
         if ix >= self.docs.len() {
             return;
         }
@@ -1369,6 +1469,26 @@ impl ElyCodeApp {
         } else {
             WindowBackgroundAppearance::Opaque
         }
+    }
+
+    /// 让编辑区、标签页和状态栏也参与玻璃效果。
+    ///
+    /// Ely 组件直接读取主题里的 `surface` / `sunken` / `bg`，所以这里改的是
+    /// 当前显示的颜色本身；不做乘法，每次渲染都用固定透明度覆盖，避免越叠越淡。
+    fn apply_glass_tokens(&self, cx: &mut Context<Self>) {
+        let alpha = if self.translucent() {
+            (0.52 + 0.34 * self.settings.background_opacity).clamp(0.55, 0.88)
+        } else {
+            1.0
+        };
+        let overlay_alpha = alpha.max(0.94);
+        let colors = &mut cx.global_mut::<Theme>().colors;
+        colors.bg.a = alpha;
+        colors.surface.a = alpha;
+        colors.sunken.a = alpha;
+        colors.hover.a = alpha;
+        colors.active.a = alpha;
+        colors.overlay.a = overlay_alpha;
     }
 
     fn set_glass(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -3365,7 +3485,7 @@ impl ElyCodeApp {
             .flex_none()
             .items_center()
             .gap_1()
-            .child(toggle_sidebar)
+            .child(div().occlude().child(toggle_sidebar))
             .child(brand);
         let middle = div().flex_1().min_w_0().flex().justify_center().child(
             div()
@@ -3382,6 +3502,7 @@ impl ElyCodeApp {
             .flex_none()
             .items_center()
             .gap_1()
+            .occlude()
             .child(quick_open)
             .child(commands)
             .child(theme_button)
@@ -3834,6 +3955,45 @@ impl ElyCodeApp {
             .active
             .and_then(|ix| self.docs.get(ix))
             .map(|doc| doc.editor.clone());
+        let scrollbar = editor.as_ref().map(|editor| {
+            let handle = editor.read(cx).scroll_handle();
+            Scrollbar::new("editor-scrollbar", &handle, Axis::Vertical).auto()
+        });
+        let wheel = editor.as_ref().map(|editor| {
+            let app = cx.entity();
+            let editor = editor.clone();
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _cx| {
+                    let app = app.clone();
+                    let editor = editor.clone();
+                    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Capture || !bounds.contains(&event.position) {
+                            return;
+                        }
+                        if event.modifiers.shift
+                            || event.modifiers.control
+                            || event.modifiers.platform
+                        {
+                            return;
+                        }
+                        let delta = f32::from(event.delta.pixel_delta(window.line_height()).y);
+                        if delta.abs() < 0.01 || app.read(cx).overlay_is_open() {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        let handle = editor.read(cx).scroll_handle();
+                        let editor = editor.clone();
+                        let _ = app
+                            .update(cx, |this, cx| this.smooth_scroll(editor, handle, delta, cx));
+                    });
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        });
         let find = self.find_overlay(cx);
         div()
             .flex()
@@ -3850,6 +4010,8 @@ impl ElyCodeApp {
                     .w_full()
                     .overflow_hidden()
                     .children(editor)
+                    .children(wheel)
+                    .children(scrollbar)
                     .children(find),
             )
             .into_any_element()
@@ -4406,6 +4568,59 @@ impl ElyCodeApp {
         }
         self.persist();
         cx.notify();
+    }
+
+    /// 是否有模态/命令浮层打开；打开时滚轮交给浮层自己处理。
+    fn overlay_is_open(&self) -> bool {
+        !matches!(self.overlay, Overlay::None)
+    }
+
+    /// 把一格滚轮变成一小段缓动滚动，而不是瞬间跳三行。
+    fn smooth_scroll(
+        &mut self,
+        editor: Entity<CodeEditor>,
+        handle: ScrollHandle,
+        delta: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let max = f32::from(handle.max_offset().y).max(0.0);
+        if max <= 0.0 {
+            return;
+        }
+        let from = f32::from(handle.offset().y);
+        let target = (from + delta).clamp(-max, 0.0);
+        log::debug!("平滑滚动：{from:.1} + {delta:.1} -> {target:.1}（上限 {max:.1}）");
+        if (target - from).abs() < 0.01 {
+            return;
+        }
+        if cx.theme().reduced_motion {
+            handle.set_offset(point(handle.offset().x, px(target)));
+            let _ = editor.update(cx, |_, cx| cx.notify());
+            return;
+        }
+        let epoch = self.scroll_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let shared = self.scroll_epoch.clone();
+        let duration = 130.0f32;
+        cx.spawn(async move |_, cx| {
+            let start = Instant::now();
+            loop {
+                if shared.load(Ordering::Relaxed) != epoch {
+                    return;
+                }
+                let t = (start.elapsed().as_secs_f32() * 1000.0 / duration).min(1.0);
+                let y = from + (target - from) * motion::ease_out_cubic(t);
+                let current = handle.offset();
+                handle.set_offset(point(current.x, px(y)));
+                editor.update(cx, |_, cx| cx.notify());
+                if t >= 1.0 {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(12))
+                    .await;
+            }
+        })
+        .detach();
     }
 
     /// 打开背景图片路径输入框。
@@ -5193,6 +5408,7 @@ impl ElyCodeApp {
 
 impl Render for ElyCodeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.apply_glass_tokens(cx);
         let colors = cx.theme().colors.clone();
         let font = cx.theme().font_family.clone();
         let base = cx.theme().text_size(TextSize::Base);
@@ -5416,7 +5632,7 @@ fn caret_point(
     top_line: Option<usize>,
 ) -> Option<TrailPoint> {
     let line_height = f32::from(metrics.line);
-    if line_height <= 0.0 {
+    if line_height <= 0.0 || f32::from(metrics.height) <= 0.0 {
         return None;
     }
     let column = position.1.saturating_sub(1) as f32;
@@ -5595,6 +5811,7 @@ mod tests {
             top: px(100.0),
             advance: px(8.0),
             line: px(16.0),
+            height: px(400.0),
             ..Default::default()
         };
         let point = caret_point((3, 5), metrics, Some(1)).expect("有行高");
