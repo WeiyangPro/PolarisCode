@@ -2,7 +2,21 @@
 
 ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个窗口、一棵文件树、一排标签页、一块代码编辑区，没有欢迎向导之外的打扰。它用 **Rust + GPUI** 写成，界面与交互来自 **Ely-GPUI-Components**，窗口质感沿用了 ELYTerminal 的毛玻璃方向，编辑器的光标、折叠、缩进和语法着色沿用 Ely 自家的 `CodeEditor`。
 
-> **状态**：初版源码，尚未在开发机上编译（该环境没有安装 Rust 工具链）。构建步骤与依赖见下文；第一次构建若遇到上游 Ely 组件库的 API 变动，请把错误发回来，按固定 rev 迭代即可。
+> **状态**：**已在 Windows 10 Pro 19045 x64 上完成真实构建与冒烟测试**。验证环境：Rust 1.100.0（`x86_64-pc-windows-msvc`）、Visual Studio 2022 Build Tools 17.14.45（MSVC 14.44 / Windows SDK 10.0.26100.0）。`cargo build` 通过，`cargo test` 13 项全部通过；启动冒烟测试成功创建 GPUI 窗口并完成 Direct3D 11.1 设备初始化。`Cargo.lock` 已提交，固定本次解析结果。
+
+**已验证环境**
+
+| 项目 | 版本 |
+| --- | --- |
+| 操作系统 | Windows 10 Pro 19045 x64 |
+| Rust | 1.100.0，host `x86_64-pc-windows-msvc` |
+| Visual Studio | 2022 Build Tools 17.14.45 |
+| MSVC | 14.44.35207 |
+| Windows SDK | 10.0.26100.0 |
+| GPUI | `gpui-pre = 0.3.12` |
+| Ely 组件库 | rev `3a7f960b457b6c0d155264a97923f1e85062ad03` |
+| 测试 | `cargo test`：13 passed |
+| 冒烟测试 | 窗口启动、NVIDIA GTX 1060 / Direct3D 11.1 初始化成功 |
 
 ## 设计来源
 
@@ -14,7 +28,7 @@ ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个窗口�
 
 - **像 VSCode 一样直接**：打开文件夹、点文件、写代码、`Ctrl/Cmd+S` 保存、标签页切换与关闭。
 - **像 ELYTerminal 一样安静**：自定义标题栏、可折叠侧栏、细边框、深色/浅色 Ely 主题、半透明面板与窗口模糊。
-- **编辑体验来自 Ely**：行号、当前行高亮、括号配对与彩虹括号、缩进参考线、折叠、粘性滚动、小地图、多光标（Ely `CodeEditor` 自带）。
+- **编辑体验来自 Ely**：行号、括号配对与彩虹括号、缩进参考线、折叠、粘性滚动、小地图、多光标（Ely `CodeEditor` 自带）。
 - **不是 IDE**：没有 LSP、调试器、Git 面板和插件系统；目标是把“打开、读、改、存”做得顺手。
 
 ## 功能
