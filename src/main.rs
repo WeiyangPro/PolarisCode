@@ -3,6 +3,7 @@
 
 mod app;
 mod files;
+mod lsp;
 mod search;
 mod settings;
 mod symbols;

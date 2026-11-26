@@ -3,6 +3,7 @@
 //! Ely GPUI Component; the file work is plain `std`.
 
 use std::{
+    collections::HashMap,
     ops::Range,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -11,8 +12,8 @@ use std::{
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant, IconButton},
     editor::{
-        CodeEditor, EditorEvent, FileHits, FindOptions, FindWidget, LineNumbers, SearchPanel,
-        SymbolOutline, find_all,
+        CodeEditor, CompletionItem, Diagnostic, EditorEvent, FileHits, FindOptions, FindWidget,
+        HoverInfo, LineNumbers, SearchPanel, SymbolKind, SymbolOutline, find_all,
     },
     forms::{
         FontPicker, Highlight, InputEvent, Slider, TextInput, code_highlights_with,
@@ -20,7 +21,7 @@ use ely_gpui_component::{
     },
     motion,
     navigation::{Command, CommandPalette, EditorTab, EditorTabs, QuickOpen},
-    primitives::{Backdrop, FocusScope, Icon, IconName, file_icon},
+    primitives::{Backdrop, FocusScope, Icon, IconName, Severity, file_icon},
     settings::{ThemeDraft, ThemeEditor},
     shell::{ResizeBorder, StatusBar, StatusBarItem, WindowControls, drag_region},
     theme::{
@@ -32,10 +33,11 @@ use gpui::{
     Focusable, FontWeight, KeyBinding, MouseButton, ObjectFit, Render, SharedString, Subscription,
     Window, WindowBackgroundAppearance, actions, div, img, prelude::*, px,
 };
+use serde_json::Value;
 
 use crate::{
     files::{self, FileTree},
-    search, settings, symbols,
+    lsp, search, settings, symbols,
     settings::{CustomPalette, Settings, ThemeChoice},
 };
 
@@ -74,6 +76,9 @@ actions!(
         SymbolOutlinePanel,
         WorkspaceSymbols,
         GoToDefinition,
+        Complete,
+        HoverDocs,
+        RestartLsp,
         QuitApp
     ]
 );
@@ -90,6 +95,8 @@ enum Overlay {
     Search,
     Outline,
     Symbols,
+    Completion,
+    Hover,
     Prompt(Prompt),
     CloseTab(usize),
 }
@@ -104,6 +111,8 @@ enum OverlayKind {
     Search,
     Outline,
     Symbols,
+    Completion,
+    Hover,
     OpenFolder,
     SaveAs,
     GoToLine,
@@ -150,6 +159,46 @@ impl SearchUi {
 struct AppearanceUi {
     ui_font: Entity<TextInput>,
     mono_font: Entity<TextInput>,
+}
+
+/// 补全浮层的数据。
+#[derive(Clone)]
+struct LspCompletionUi {
+    items: Vec<CompletionItem>,
+    path: PathBuf,
+    head: usize,
+    word_start: usize,
+}
+
+/// 悬停文档浮层的数据。
+#[derive(Clone)]
+struct LspHoverUi {
+    signature: SharedString,
+    docs: Vec<SharedString>,
+    problem: Option<(Severity, SharedString)>,
+}
+
+/// 等待打开的文件位置；行从 0 开始，列是 LSP 的 UTF-16 列。
+struct LspOpen {
+    path: PathBuf,
+    line: u32,
+    character: u32,
+}
+
+/// 已发出、等待响应的 LSP 请求。
+enum LspRequest {
+    Initialize,
+    Completion {
+        path: PathBuf,
+        head: usize,
+        word_start: usize,
+    },
+    Hover {
+        path: PathBuf,
+    },
+    Definition {
+        name: String,
+    },
 }
 
 /// 文件内查找/替换的状态与输入框。
@@ -251,6 +300,18 @@ pub struct ElyCodeApp {
     appearance: Option<AppearanceUi>,
     /// 工作区符号索引，按需建立；保存或切换工作区后失效。
     project_symbols: Option<Vec<symbols::ProjectSymbol>>,
+    lsp: Option<lsp::Session>,
+    lsp_generation: u64,
+    lsp_pending: HashMap<u64, LspRequest>,
+    lsp_initialized: bool,
+    lsp_failed: bool,
+    /// 每个已打开文件当前的诊断数量。
+    lsp_problems: HashMap<PathBuf, usize>,
+    completion: Option<LspCompletionUi>,
+    hover: Option<LspHoverUi>,
+    pending_lsp_open: Option<LspOpen>,
+    /// 下一次渲染时把键盘焦点交给窗口根节点（例如悬停卡片出现时）。
+    focus_root: bool,
     /// Whether the next render should hand focus back to the active editor.
     pending_focus: bool,
     notice: Option<Notice>,
@@ -313,6 +374,16 @@ impl ElyCodeApp {
             search: None,
             appearance: None,
             project_symbols: None,
+            lsp: None,
+            lsp_generation: 0,
+            lsp_pending: HashMap::new(),
+            lsp_initialized: false,
+            lsp_failed: false,
+            lsp_problems: HashMap::new(),
+            completion: None,
+            hover: None,
+            pending_lsp_open: None,
+            focus_root: false,
             pending_focus: false,
             notice: None,
             notice_serial: 0,
@@ -351,6 +422,8 @@ impl ElyCodeApp {
             KeyBinding::new("cmd-shift-o", SymbolOutlinePanel, Some(CONTEXT)),
             KeyBinding::new("cmd-t", WorkspaceSymbols, Some(CONTEXT)),
             KeyBinding::new("f12", GoToDefinition, Some(CONTEXT)),
+            KeyBinding::new("ctrl-space", Complete, Some(CONTEXT)),
+            KeyBinding::new("cmd-shift-h", HoverDocs, Some(CONTEXT)),
             KeyBinding::new("cmd-q", QuitApp, None),
         ];
         #[cfg(not(target_os = "macos"))]
@@ -375,6 +448,8 @@ impl ElyCodeApp {
             KeyBinding::new("ctrl-shift-o", SymbolOutlinePanel, Some(CONTEXT)),
             KeyBinding::new("ctrl-t", WorkspaceSymbols, Some(CONTEXT)),
             KeyBinding::new("f12", GoToDefinition, Some(CONTEXT)),
+            KeyBinding::new("ctrl-space", Complete, Some(CONTEXT)),
+            KeyBinding::new("ctrl-shift-h", HoverDocs, Some(CONTEXT)),
             KeyBinding::new("ctrl-q", QuitApp, None),
         ];
         cx.bind_keys(bindings);
@@ -407,6 +482,14 @@ impl ElyCodeApp {
         let name = folder_name(&root);
         self.workspace = Some(root);
         self.project_symbols = None;
+        self.lsp = None;
+        self.lsp_initialized = false;
+        self.lsp_failed = false;
+        self.lsp_pending.clear();
+        self.lsp_generation += 1;
+        self.lsp_problems.clear();
+        self.completion = None;
+        self.hover = None;
         if let Some(search) = &mut self.search {
             search.generation += 1;
             search.results.clear();
@@ -524,6 +607,9 @@ impl ElyCodeApp {
         self.remember_recent(&path);
         self.persist();
         if !quiet {
+            let language = self.docs[ix].language.clone();
+            let text = self.docs[ix].editor.read(cx).text().to_string();
+            self.lsp_open_document(&path, language.as_ref(), &text, cx);
             self.set_notice(format!("Opened {title}"), false, cx);
             cx.notify();
         }
@@ -575,6 +661,12 @@ impl ElyCodeApp {
         if dirty && self.docs[ix].preview {
             self.docs[ix].preview = false;
         }
+        let path = self.docs[ix].path.clone();
+        let language = self.docs[ix].language.clone();
+        let text = editor.read(cx).text().to_string();
+        if let Some(path) = path {
+            self.lsp_change_document(&path, language.as_ref(), &text, cx);
+        }
         cx.notify();
     }
 
@@ -586,6 +678,9 @@ impl ElyCodeApp {
         if self.docs[ix].dirty {
             self.docs[ix].preview = false;
             return;
+        }
+        if let Some(path) = self.docs[ix].path.clone() {
+            self.lsp_close_document(&path);
         }
         self.docs.remove(ix);
         self.active = match self.active {
@@ -756,6 +851,9 @@ impl ElyCodeApp {
         if ix >= self.docs.len() {
             return;
         }
+        if let Some(path) = self.docs[ix].path.clone() {
+            self.lsp_close_document(&path);
+        }
         self.docs.remove(ix);
         self.active = match self.active {
             Some(active) if active > ix => Some(active - 1),
@@ -821,6 +919,9 @@ impl ElyCodeApp {
                 self.remember_recent(&path);
                 self.persist();
                 self.project_symbols = None;
+                if let Some(session) = &mut self.lsp {
+                    let _ = session.did_save(&path);
+                }
                 self.set_notice(format!("已保存 {title}"), false, cx);
                 cx.notify();
                 true
@@ -893,6 +994,8 @@ impl ElyCodeApp {
             return Err("the tab closed before it could be saved".to_string());
         }
         let text = self.docs[ix].editor.read(cx).text().to_string();
+        let old_path = self.docs[ix].path.clone();
+        let lsp_text = text.clone();
         if let Some(parent) = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -915,10 +1018,19 @@ impl ElyCodeApp {
             doc.id = id;
             doc.title = title.clone();
             doc.path = Some(path.clone());
-            doc.language = language;
+            doc.language = language.clone();
             doc.saved = text;
             doc.dirty = false;
         }
+        if old_path
+            .as_deref()
+            .is_some_and(|old| old != path.as_path())
+        {
+            if let Some(old) = old_path {
+                self.lsp_close_document(&old);
+            }
+        }
+        self.lsp_open_document(&path, language.as_ref(), &lsp_text, cx);
         self.refresh_index();
         self.remember_recent(&path);
         self.persist();
@@ -1194,6 +1306,38 @@ impl ElyCodeApp {
 
     fn set_sidebar(&mut self, open: bool, cx: &mut Context<Self>) {
         self.settings.sidebar = open;
+        self.persist();
+        cx.notify();
+    }
+
+    /// 打开或关闭语言服务器；关闭时清掉诊断并结束进程。
+    fn set_lsp_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.lsp_enabled = on;
+        if !on {
+            self.lsp = None;
+            self.lsp_initialized = false;
+            self.lsp_pending.clear();
+            self.lsp_generation += 1;
+            let paths: Vec<PathBuf> = self.lsp_problems.keys().cloned().collect();
+            for path in &paths {
+                if let Some(ix) = self
+                    .docs
+                    .iter()
+                    .position(|doc| doc.path.as_deref() == Some(path.as_path()))
+                {
+                    let editor = self.docs[ix].editor.clone();
+                    editor.update(cx, |editor, cx| {
+                        editor.set_diagnostics(Vec::new(), cx)
+                    });
+                }
+            }
+            self.lsp_problems.clear();
+            self.completion = None;
+            self.hover = None;
+            if self.overlay_is_lsp_panel() {
+                self.overlay = Overlay::None;
+            }
+        }
         self.persist();
         cx.notify();
     }
@@ -1797,36 +1941,876 @@ impl ElyCodeApp {
     }
 
     /// 以光标所在单词查找工作区符号定义。
-    fn go_to_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 转到定义：优先使用 LSP，语言服务器不可用时退回工作区符号索引。
+    fn go_to_definition(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.active else {
             self.set_notice("没有打开的文档", false, cx);
             return;
         };
         let editor = self.docs[ix].editor.clone();
-        let word = {
+        let (path, language, text, head, name) = {
             let editor = editor.read(cx);
             let head = editor.primary().head;
-            editor.buffer().word_at(head)
+            let word = editor.buffer().word_at(head);
+            let text = editor.text().to_string();
+            let name = text[word].to_string();
+            (
+                self.docs[ix].path.clone(),
+                self.docs[ix].language.clone(),
+                text,
+                head,
+                name,
+            )
         };
-        let name = editor.read(cx).text()[word].to_string();
         if name.trim().is_empty() {
             self.set_notice("光标不在一个名字上", false, cx);
             return;
         }
-        if !self.ensure_symbol_index(cx) {
-            return;
-        }
-        let found = self.project_symbols.as_ref().and_then(|index| {
-            index
-                .iter()
-                .position(|symbol| symbol.name == name)
-        });
-        match found {
-            Some(found) => self.open_project_symbol(found, window, cx),
-            None => {
-                self.set_notice(format!("未找到“{name}”的定义"), true, cx);
+        if language.as_ref() == "Rust" {
+            if self.lsp.is_none() {
+                let _ = self.ensure_lsp(cx);
+            }
+            if self.lsp.is_some() && self.lsp_initialized {
+                if let (Some(path), Some(lsp)) = (path.clone(), self.lsp.as_mut()) {
+                    let (line, character) = lsp::position_of(&text, head);
+                    let params = serde_json::json!({
+                        "textDocument": { "uri": lsp::path_to_uri(&path) },
+                        "position": { "line": line, "character": character }
+                    });
+                    match lsp.request("textDocument/definition", params) {
+                        Ok(id) => {
+                            self.lsp_pending.insert(
+                                id,
+                                LspRequest::Definition { name: name.clone() },
+                            );
+                            return;
+                        }
+                        Err(error) => {
+                            log::warn!("LSP: 定义请求发送失败：{error}");
+                        }
+                    }
+                }
             }
         }
+        if let Some(location) = self.heuristic_definition(&name, cx) {
+            self.pending_lsp_open = Some(location);
+            self.pending_focus = false;
+            cx.notify();
+        } else {
+            self.set_notice(format!("未找到“{name}”的定义"), true, cx);
+        }
+    }
+
+    /// 用工作区符号索引找定义。
+    fn heuristic_definition(&mut self, name: &str, cx: &mut Context<Self>) -> Option<LspOpen> {
+        if !self.ensure_symbol_index(cx) {
+            return None;
+        }
+        let root = self.workspace.clone()?;
+        let symbol = self
+            .project_symbols
+            .as_ref()?
+            .iter()
+            .find(|symbol| symbol.name == name)?
+            .clone();
+        Some(LspOpen {
+            path: root.join(symbol.path.replace('/', std::path::MAIN_SEPARATOR_STR)),
+            line: symbol.line as u32,
+            character: 0,
+        })
+    }
+
+    /// 在渲染阶段打开 LSP 返回的位置，因为此时才有 `Window`。
+    fn open_lsp_location(
+        &mut self,
+        location: LspOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = location.path.clone();
+        self.open_path(location.path, window, cx, false, false);
+        let Some(ix) = self.active else {
+            return;
+        };
+        if self.docs[ix].path.as_deref() != Some(path.as_path()) {
+            return;
+        }
+        let editor = self.docs[ix].editor.clone();
+        let offset = {
+            let editor = editor.read(cx);
+            lsp::offset_of(editor.text(), location.line, location.character)
+        };
+        editor.update(cx, |editor, cx| editor.select([offset..offset], cx));
+        self.cursor = editor.read(cx).position();
+        let focus = editor.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.pending_focus = false;
+        cx.notify();
+    }
+
+    /// 启动语言服务器，并把已打开的 Rust 文档交给它。
+    fn ensure_lsp(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.lsp.is_some() {
+            return true;
+        }
+        if !self.settings.lsp_enabled || self.lsp_failed {
+            return false;
+        }
+        let Some(root) = self.workspace.clone() else {
+            return false;
+        };
+        let command = if self.settings.lsp_command.trim().is_empty() {
+            "rust-analyzer".to_string()
+        } else {
+            self.settings.lsp_command.clone()
+        };
+        let mut session = match lsp::Session::start(&root, &command) {
+            Ok(session) => session,
+            Err(error) => {
+                self.lsp_failed = true;
+                self.set_notice(
+                    format!(
+                        "无法启动语言服务器“{command}”：{error}。Rust 可运行 rustup component add rust-analyzer。"
+                    ),
+                    true,
+                    cx,
+                );
+                return false;
+            }
+        };
+        let id = match session.initialize(&root) {
+            Ok(id) => id,
+            Err(error) => {
+                self.lsp_failed = true;
+                self.set_notice(format!("语言服务器初始化失败：{error}"), true, cx);
+                return false;
+            }
+        };
+        let opened: Vec<(PathBuf, String)> = self
+            .docs
+            .iter()
+            .filter(|doc| doc.language.as_ref() == "Rust")
+            .filter_map(|doc| {
+                doc.path
+                    .clone()
+                    .map(|path| (path, doc.editor.read(cx).text().to_string()))
+            })
+            .collect();
+        for (path, text) in &opened {
+            if let Err(error) = session.did_open(path, "rust", text) {
+                log::warn!("LSP: 打开文档失败：{error}");
+            }
+        }
+        self.lsp = Some(session);
+        self.lsp_initialized = false;
+        self.lsp_pending.clear();
+        self.lsp_pending.insert(id, LspRequest::Initialize);
+        self.lsp_generation += 1;
+        let generation = self.lsp_generation;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                match this.update(cx, |this, cx| this.drain_lsp(generation, cx)) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+        log::info!("LSP: 已启动 {command}");
+        true
+    }
+
+    /// 重启语言服务器。
+    fn restart_lsp(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.lsp = None;
+        self.lsp_initialized = false;
+        self.lsp_failed = false;
+        self.lsp_pending.clear();
+        self.lsp_generation += 1;
+        self.completion = None;
+        self.hover = None;
+        self.pending_lsp_open = None;
+        if self.overlay_is_lsp_panel() {
+            self.overlay = Overlay::None;
+        }
+        if self.ensure_lsp(cx) {
+            self.set_notice("语言服务器已重启", false, cx);
+        }
+    }
+
+    fn overlay_is_lsp_panel(&self) -> bool {
+        matches!(self.overlay, Overlay::Completion | Overlay::Hover)
+    }
+
+    /// 把打开的文件告诉语言服务器。
+    fn lsp_open_document(
+        &mut self,
+        path: &Path,
+        language: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if language != "Rust" {
+            return;
+        }
+        if !self.ensure_lsp(cx) {
+            return;
+        }
+        if let Some(session) = &mut self.lsp {
+            if let Err(error) = session.did_open(path, "rust", text) {
+                log::warn!("LSP: 打开文档失败：{error}");
+            }
+        }
+    }
+
+    /// 把编辑后的全文同步给语言服务器。
+    fn lsp_change_document(
+        &mut self,
+        path: &Path,
+        language: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if language != "Rust" {
+            return;
+        }
+        if self.lsp.is_none() && !self.ensure_lsp(cx) {
+            return;
+        }
+        if let Some(session) = &mut self.lsp {
+            if let Err(error) = session.did_change(path, text) {
+                log::warn!("LSP: 同步文档失败：{error}");
+            }
+        }
+    }
+
+    /// 通知语言服务器某文件已关闭。
+    fn lsp_close_document(&mut self, path: &Path) {
+        if let Some(session) = &mut self.lsp {
+            if let Err(error) = session.did_close(path) {
+                log::warn!("LSP: 关闭文档失败：{error}");
+            }
+        }
+        self.lsp_problems.remove(path);
+    }
+
+    /// 取走并处理语言服务器事件；返回会话是否仍然存在。
+    fn drain_lsp(&mut self, generation: u64, cx: &mut Context<Self>) -> bool {
+        if self.lsp_generation != generation || self.lsp.is_none() {
+            return false;
+        }
+        let mut events = Vec::new();
+        if let Some(session) = &self.lsp {
+            while let Some(event) = session.try_event() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                lsp::Event::Message(message) => self.handle_lsp_message(message, cx),
+                lsp::Event::Stderr(line) => {
+                    if !line.trim().is_empty() {
+                        log::warn!("语言服务器 stderr: {line}");
+                    }
+                }
+                lsp::Event::Exited(reason) => {
+                    log::error!("语言服务器退出：{reason}");
+                    self.lsp_stopped(cx);
+                    return false;
+                }
+            }
+            if self.lsp.is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// 语言服务器退出后清掉诊断与会话。
+    fn lsp_stopped(&mut self, cx: &mut Context<Self>) {
+        self.lsp = None;
+        self.lsp_initialized = false;
+        self.lsp_pending.clear();
+        let paths: Vec<PathBuf> = self.lsp_problems.keys().cloned().collect();
+        for path in &paths {
+            if let Some(ix) = self
+                .docs
+                .iter()
+                .position(|doc| doc.path.as_deref() == Some(path.as_path()))
+            {
+                let editor = self.docs[ix].editor.clone();
+                editor.update(cx, |editor, cx| editor.set_diagnostics(Vec::new(), cx));
+            }
+        }
+        self.lsp_problems.clear();
+        self.completion = None;
+        self.hover = None;
+        if self.overlay_is_lsp_panel() {
+            self.overlay = Overlay::None;
+        }
+        self.set_notice("语言服务器已退出，语法诊断已清除", true, cx);
+    }
+
+    /// 判断一条消息是响应、通知还是服务器请求。
+    fn handle_lsp_message(&mut self, message: Value, cx: &mut Context<Self>) {
+        let id = message.get("id").cloned();
+        let method = message
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        match (id, method) {
+            (Some(id), Some(method)) => {
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                self.answer_lsp_request(id, &method, params);
+            }
+            (Some(id), None) => {
+                let Some(id) = id.as_u64() else {
+                    return;
+                };
+                let Some(request) = self.lsp_pending.remove(&id) else {
+                    return;
+                };
+                let result = message.get("result").cloned();
+                let error = message.get("error").cloned();
+                self.handle_lsp_response(request, result, error, cx);
+            }
+            (None, Some(method)) => {
+                let params = message.get("params").cloned().unwrap_or(Value::Null);
+                self.handle_lsp_notification(&method, params, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// 回应语言服务器主动发来的请求；多数只需要空结果。
+    fn answer_lsp_request(&mut self, id: Value, method: &str, params: Value) {
+        let result = match method {
+            "workspace/configuration" => {
+                let count = params
+                    .get("items")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                Value::Array(vec![Value::Null; count])
+            }
+            "workspace/workspaceFolders" => self
+                .workspace
+                .as_ref()
+                .map(|root| {
+                    serde_json::json!([{
+                        "uri": lsp::path_to_uri(root),
+                        "name": folder_name(root)
+                    }])
+                })
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+            "workspace/applyEdit" => serde_json::json!({ "applied": false }),
+            _ => Value::Null,
+        };
+        if let Some(session) = &mut self.lsp {
+            if let Err(error) = session.respond(id, result) {
+                log::warn!("LSP: 回应服务器请求失败：{error}");
+            }
+        }
+    }
+
+    /// 处理初始化、补全、悬停与定义响应。
+    fn handle_lsp_response(
+        &mut self,
+        request: LspRequest,
+        result: Option<Value>,
+        error: Option<Value>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(error) = error {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("未知错误");
+            self.set_notice(format!("语言服务器错误：{message}"), true, cx);
+            return;
+        }
+        match request {
+            LspRequest::Initialize => {
+                if let Some(session) = &mut self.lsp {
+                    if let Err(error) = session.finish_initialize() {
+                        self.set_notice(format!("语言服务器握手失败：{error}"), true, cx);
+                    }
+                }
+                self.lsp_initialized = true;
+                self.set_notice("语言服务器就绪", false, cx);
+                cx.notify();
+            }
+            LspRequest::Completion {
+                path,
+                head,
+                word_start,
+            } => {
+                let Some(result) = result else {
+                    return;
+                };
+                let items = completion_items(&result);
+                if items.is_empty() {
+                    return;
+                }
+                if self.completion.is_none() {
+                    return;
+                }
+                if self.active_path().as_deref() != Some(path.as_path()) {
+                    return;
+                }
+                self.completion = Some(LspCompletionUi {
+                    items,
+                    path,
+                    head,
+                    word_start,
+                });
+                self.overlay = Overlay::Completion;
+                self.pending_focus = false;
+                cx.notify();
+            }
+            LspRequest::Hover { path } => {
+                let Some(text) = result.as_ref().and_then(hover_text) else {
+                    self.set_notice("这里没有悬停信息", false, cx);
+                    return;
+                };
+                if self.active_path().as_deref() != Some(path.as_path()) {
+                    return;
+                }
+                let (signature, docs) = split_hover(&text);
+                self.hover = Some(LspHoverUi {
+                    signature,
+                    docs,
+                    problem: None,
+                });
+                self.overlay = Overlay::Hover;
+                self.pending_focus = false;
+                self.focus_root = true;
+                cx.notify();
+            }
+            LspRequest::Definition { name } => {
+                if let Some(location) = result.as_ref().and_then(location_from) {
+                    self.pending_lsp_open = Some(location);
+                    self.pending_focus = false;
+                    cx.notify();
+                    return;
+                }
+                if let Some(location) = self.heuristic_definition(&name, cx) {
+                    self.pending_lsp_open = Some(location);
+                    self.pending_focus = false;
+                    cx.notify();
+                } else {
+                    self.set_notice(format!("未找到“{name}”的定义"), true, cx);
+                }
+            }
+        }
+    }
+
+    /// 处理服务器通知，主要是诊断。
+    fn handle_lsp_notification(
+        &mut self,
+        method: &str,
+        params: Value,
+        cx: &mut Context<Self>,
+    ) {
+        match method {
+            "textDocument/publishDiagnostics" => {
+                let Some(uri) = params.get("uri").and_then(Value::as_str) else {
+                    return;
+                };
+                let Some(ix) = self.docs.iter().position(|doc| {
+                    doc.path
+                        .as_ref()
+                        .is_some_and(|path| lsp::path_to_uri(path) == uri)
+                }) else {
+                    return;
+                };
+                let text = self.docs[ix].editor.read(cx).text().to_string();
+                let path = self.docs[ix].path.clone().unwrap_or_default();
+                let editor = self.docs[ix].editor.clone();
+                let mut diagnostics = Vec::new();
+                for raw in params
+                    .get("diagnostics")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let Some(range) = raw.get("range") else {
+                        continue;
+                    };
+                    let start = lsp_position(range.get("start"));
+                    let end = lsp_position(range.get("end"));
+                    let (Some((line, character)), Some((end_line, end_character))) =
+                        (start, end)
+                    else {
+                        continue;
+                    };
+                    let start = lsp::offset_of(&text, line, character);
+                    let end = lsp::offset_of(&text, end_line, end_character);
+                    if start > end
+                        || !text.is_char_boundary(start)
+                        || !text.is_char_boundary(end)
+                    {
+                        continue;
+                    }
+                    let mut message = raw
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(source) = raw.get("source").and_then(Value::as_str) {
+                        if !source.is_empty() {
+                            message.push_str(&format!("（{source}）"));
+                        }
+                    }
+                    diagnostics.push(Diagnostic {
+                        range: start..end,
+                        severity: diagnostic_severity(raw.get("severity")),
+                        message: message.into(),
+                    });
+                }
+                let count = diagnostics.len();
+                editor.update(cx, |editor, cx| editor.set_diagnostics(diagnostics, cx));
+                if count == 0 {
+                    self.lsp_problems.remove(&path);
+                } else {
+                    self.lsp_problems.insert(path, count);
+                }
+                cx.notify();
+            }
+            "window/showMessage" => {
+                if let Some(message) = params.get("message").and_then(Value::as_str) {
+                    self.set_notice(message.to_string(), true, cx);
+                }
+            }
+            "window/logMessage" => {
+                if let Some(message) = params.get("message").and_then(Value::as_str) {
+                    log::info!("语言服务器: {message}");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 请求补全：先展示本地单词，LSP 响应到达后替换。
+    fn request_completion(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else {
+            self.set_notice("没有打开的文档", false, cx);
+            return;
+        };
+        let (path, language, text, head, word_start, prefix) = {
+            let editor = self.docs[ix].editor.read(cx);
+            let head = editor.primary().head;
+            let word_start = editor.buffer().word_start(head);
+            let text = editor.text().to_string();
+            let prefix = text
+                .get(word_start..head)
+                .unwrap_or_default()
+                .to_string();
+            (
+                self.docs[ix].path.clone(),
+                self.docs[ix].language.clone(),
+                text,
+                head,
+                word_start,
+                prefix,
+            )
+        };
+        let Some(path) = path else {
+            self.set_notice("未命名文档暂时没有补全", false, cx);
+            return;
+        };
+        self.open_local_completion(
+            path.clone(),
+            head,
+            word_start,
+            &text,
+            &prefix,
+            cx,
+        );
+        if language.as_ref() != "Rust" {
+            return;
+        }
+        if !self.ensure_lsp(cx) || !self.lsp_initialized {
+            return;
+        }
+        let (line, character) = lsp::position_of(&text, head);
+        let params = serde_json::json!({
+            "textDocument": { "uri": lsp::path_to_uri(&path) },
+            "position": { "line": line, "character": character },
+            "context": { "triggerKind": 1 }
+        });
+        if let Some(session) = &mut self.lsp {
+            match session.request("textDocument/completion", params) {
+                Ok(id) => {
+                    self.lsp_pending.insert(
+                        id,
+                        LspRequest::Completion {
+                            path,
+                            head,
+                            word_start,
+                        },
+                    );
+                }
+                Err(error) => log::warn!("LSP: 补全请求失败：{error}"),
+            }
+        }
+    }
+
+    /// 打开本地单词补全，保证没有语言服务器时也能补全。
+    fn open_local_completion(
+        &mut self,
+        path: PathBuf,
+        head: usize,
+        word_start: usize,
+        text: &str,
+        prefix: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let mut words: Vec<String> = text
+            .split(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
+            .filter(|word| word.chars().count() >= 2)
+            .filter(|word| !word.chars().next().is_some_and(char::is_numeric))
+            .map(str::to_string)
+            .collect();
+        words.sort();
+        words.dedup();
+        if !prefix.is_empty() {
+            let prefix = prefix.to_lowercase();
+            words.retain(|word| word.to_lowercase().starts_with(&prefix));
+        }
+        let items: Vec<CompletionItem> = words
+            .into_iter()
+            .take(300)
+            .map(|word| CompletionItem::new(word, SymbolKind::Variable))
+            .collect();
+        self.completion = Some(LspCompletionUi {
+            items,
+            path,
+            head,
+            word_start,
+        });
+        self.overlay = Overlay::Completion;
+        self.pending_focus = false;
+        cx.notify();
+    }
+
+    /// 补全浮层。
+    fn completion_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let source = self.completion.as_ref()?;
+        let data = LspCompletionUi {
+            items: source.items.clone(),
+            path: source.path.clone(),
+            head: source.head,
+            word_start: source.word_start,
+        };
+        let commands: Vec<Command> = data
+            .items
+            .iter()
+            .take(500)
+            .enumerate()
+            .map(|(ix, item)| {
+                let label = match &item.detail {
+                    Some(detail) => format!("{}  ·  {}", item.label, detail),
+                    None => item.label.to_string(),
+                };
+                Command::new(format!("completion:{ix}"), label).icon(item.kind.icon())
+            })
+            .collect();
+        let close = cx.entity();
+        let run = cx.entity();
+        let run_data = data.clone();
+        Some(
+            CommandPalette::new("completion-palette", move |_window, cx| {
+                let _ = close.update(cx, |this, cx| {
+                    this.completion = None;
+                    this.overlay = Overlay::None;
+                    this.pending_focus = true;
+                    cx.notify();
+                });
+            })
+            .group("补全", commands)
+            .on_run(move |value, window, cx| {
+                let Some(ix) = value
+                    .strip_prefix("completion:")
+                    .and_then(|ix| ix.parse::<usize>().ok())
+                else {
+                    return;
+                };
+                let data = run_data.clone();
+                let _ = run.update(cx, |this, cx| {
+                    this.insert_completion(data, ix, window, cx)
+                });
+            })
+            .into_any_element(),
+        )
+    }
+
+    /// 把选中的补全项写入编辑器。
+    fn insert_completion(
+        &mut self,
+        data: LspCompletionUi,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay = Overlay::None;
+        self.completion = None;
+        let Some(item) = data.items.get(ix).cloned() else {
+            return;
+        };
+        let Some(active) = self.active else {
+            return;
+        };
+        if self.docs[active].path.as_deref() != Some(data.path.as_path()) {
+            self.set_notice("文档已切换，补全已取消", false, cx);
+            return;
+        }
+        let editor = self.docs[active].editor.clone();
+        let text = editor.read(cx).text().to_string();
+        let start = data.word_start.min(text.len());
+        let end = data.head.min(text.len());
+        if start > end
+            || !text.is_char_boundary(start)
+            || !text.is_char_boundary(end)
+        {
+            self.set_notice("补全位置已失效", false, cx);
+            return;
+        }
+        let insert = item.label.to_string();
+        editor.update(cx, |editor, cx| editor.edit([(start..end, insert)], cx));
+        let focus = editor.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.pending_focus = false;
+        cx.notify();
+    }
+
+    /// 请求悬停文档。
+    fn request_hover(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else {
+            self.set_notice("没有打开的文档", false, cx);
+            return;
+        };
+        let (path, language, text, head) = {
+            let editor = self.docs[ix].editor.read(cx);
+            (
+                self.docs[ix].path.clone(),
+                self.docs[ix].language.clone(),
+                editor.text().to_string(),
+                editor.primary().head,
+            )
+        };
+        let Some(path) = path else {
+            return;
+        };
+        if language.as_ref() != "Rust" {
+            self.set_notice("当前文件没有接入语言服务器", false, cx);
+            return;
+        }
+        if !self.ensure_lsp(cx) {
+            return;
+        }
+        if !self.lsp_initialized {
+            self.set_notice("语言服务器正在初始化，请稍后再试", false, cx);
+            return;
+        }
+        let (line, character) = lsp::position_of(&text, head);
+        let params = serde_json::json!({
+            "textDocument": { "uri": lsp::path_to_uri(&path) },
+            "position": { "line": line, "character": character }
+        });
+        if let Some(session) = &mut self.lsp {
+            match session.request("textDocument/hover", params) {
+                Ok(id) => {
+                    self.lsp_pending.insert(id, LspRequest::Hover { path });
+                }
+                Err(error) => self.set_notice(
+                    format!("悬停请求失败：{error}"),
+                    true,
+                    cx,
+                ),
+            }
+        }
+    }
+
+    /// 悬停文档浮层。
+    fn hover_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let hover = self.hover.clone()?;
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let this = cx.entity();
+        let close = {
+            let this = this.clone();
+            IconButton::new("hover-close", IconName::X)
+                .size(ControlSize::Sm)
+                .tooltip("关闭")
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.hover = None;
+                        this.overlay = Overlay::None;
+                        this.pending_focus = true;
+                        cx.notify();
+                    });
+                })
+        };
+        let mut info = HoverInfo::new("lsp-hover", hover.signature.clone());
+        if let Some((severity, message)) = hover.problem.clone() {
+            info = info.problem(severity, message);
+        }
+        for paragraph in hover.docs.clone() {
+            info = info.docs(paragraph);
+        }
+        let card = div()
+            .w(px(560.0))
+            .max_h(px(480.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_color(colors.fg)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Lg))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("悬停文档"),
+                    )
+                    .child(close),
+            )
+            .child(info);
+        let dismiss = cx.entity();
+        Some(
+            Backdrop::new("hover-scrim")
+                .on_dismiss(move |_window, cx| {
+                    let _ = dismiss.update(cx, |this, cx| {
+                        this.hover = None;
+                        this.overlay = Overlay::None;
+                        this.pending_focus = true;
+                        cx.notify();
+                    });
+                })
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// 当前活动文档的绝对路径。
+    fn active_path(&self) -> Option<PathBuf> {
+        self.active
+            .and_then(|ix| self.docs.get(ix))
+            .and_then(|doc| doc.path.clone())
     }
 
     /// 工作区搜索浮层。
@@ -2158,6 +3142,9 @@ impl ElyCodeApp {
             "edit.outline" => self.open_outline(window, cx),
             "edit.symbols" => self.open_symbols(window, cx),
             "edit.definition" => self.go_to_definition(window, cx),
+            "edit.complete" => self.request_completion(window, cx),
+            "edit.hover" => self.request_hover(window, cx),
+            "edit.restart_lsp" => self.restart_lsp(window, cx),
             "view.quick_open" => self.open_quick_open(cx),
             "view.commands" => self.open_commands(cx),
             "view.sidebar" => self.set_sidebar(!self.settings.sidebar, cx),
@@ -2180,6 +3167,8 @@ impl ElyCodeApp {
             Overlay::Search => Some(OverlayKind::Search),
             Overlay::Outline => Some(OverlayKind::Outline),
             Overlay::Symbols => Some(OverlayKind::Symbols),
+            Overlay::Completion => Some(OverlayKind::Completion),
+            Overlay::Hover => Some(OverlayKind::Hover),
             Overlay::Prompt(prompt) => Some(match prompt.kind {
                 PromptKind::OpenFolder => OverlayKind::OpenFolder,
                 PromptKind::SaveAs { .. } => OverlayKind::SaveAs,
@@ -2236,7 +3225,7 @@ impl ElyCodeApp {
             .workspace
             .as_ref()
             .map(|root| folder_name(root))
-            .unwrap_or_else(|| "No folder".to_string());
+            .unwrap_or_else(|| "未打开文件夹".to_string());
         let doc_title = self
             .active
             .and_then(|ix| self.docs.get(ix))
@@ -2460,7 +3449,7 @@ impl ElyCodeApp {
             .workspace
             .as_ref()
             .map(|root| folder_name(root))
-            .unwrap_or_else(|| "No folder".to_string());
+            .unwrap_or_else(|| "未打开文件夹".to_string());
         let file_count = self.files.len();
         let this = cx.entity();
 
@@ -2962,7 +3951,7 @@ impl ElyCodeApp {
             .workspace
             .as_ref()
             .map(|root| folder_name(root))
-            .unwrap_or_else(|| "No folder".to_string());
+            .unwrap_or_else(|| "未打开文件夹".to_string());
         let active = self.active.and_then(|ix| self.docs.get(ix));
         let language = active
             .map(|doc| doc.language.clone())
@@ -2974,41 +3963,65 @@ impl ElyCodeApp {
                 StatusBarItem::new("status-workspace")
                     .icon(IconName::Folder)
                     .label(workspace)
-                    .tooltip("Workspace"),
+                    .tooltip("工作区"),
             )
             .left(
                 StatusBarItem::new("status-files")
                     .icon(IconName::FileText)
-                    .label(format!("{} files", self.files.len()))
-                    .tooltip("Files in the workspace"),
+                    .label(format!("{} 个文件", self.files.len()))
+                    .tooltip("工作区文件数"),
             )
             .right(
                 StatusBarItem::new("status-language")
                     .icon(IconName::Code)
                     .label(language)
-                    .tooltip("Language"),
+                    .tooltip("语言"),
             )
             .right(
                 StatusBarItem::new("status-position")
-                    .label(format!("Ln {line}, Col {column}"))
-                    .tooltip("Cursor position"),
+                    .label(format!("第 {line} 行，第 {column} 列"))
+                    .tooltip("光标位置"),
             )
             .right(
                 StatusBarItem::new("status-encoding")
                     .label("UTF-8")
-                    .tooltip("Encoding"),
+                    .tooltip("编码"),
             )
             .right(
                 StatusBarItem::new("status-ending")
                     .label("LF")
-                    .tooltip("Line ending"),
+                    .tooltip("行尾"),
             );
         if dirty {
             bar = bar.right(
                 StatusBarItem::new("status-dirty")
                     .icon(IconName::Circle)
-                    .label("Unsaved")
-                    .tooltip("Unsaved changes"),
+                    .label("未保存")
+                    .tooltip("有未保存的修改"),
+            );
+        }
+        let problems = self
+            .active_path()
+            .and_then(|path| self.lsp_problems.get(&path).copied())
+            .unwrap_or(0);
+        if problems > 0 {
+            bar = bar.right(
+                StatusBarItem::new("status-problems")
+                    .icon(IconName::CircleAlert)
+                    .label(format!("{problems} 个问题"))
+                    .tooltip("语言服务器诊断"),
+            );
+        }
+        if self.lsp.is_some() {
+            bar = bar.right(
+                StatusBarItem::new("status-lsp")
+                    .icon(IconName::Code)
+                    .label(if self.lsp_initialized {
+                        "LSP 就绪"
+                    } else {
+                        "LSP 启动中"
+                    })
+                    .tooltip("语言服务器状态"),
             );
         }
         if let Some(notice) = &self.notice {
@@ -3049,6 +4062,8 @@ impl ElyCodeApp {
             OverlayKind::Search => self.search_overlay(cx).unwrap_or_else(|| div().into_any_element()),
             OverlayKind::Outline => self.outline_overlay(cx).unwrap_or_else(|| div().into_any_element()),
             OverlayKind::Symbols => self.symbols_overlay(cx).unwrap_or_else(|| div().into_any_element()),
+            OverlayKind::Completion => self.completion_overlay(cx).unwrap_or_else(|| div().into_any_element()),
+            OverlayKind::Hover => self.hover_overlay(cx).unwrap_or_else(|| div().into_any_element()),
             OverlayKind::OpenFolder
             | OverlayKind::SaveAs
             | OverlayKind::GoToLine
@@ -3170,6 +4185,17 @@ impl ElyCodeApp {
                 Command::new("edit.definition", "转到定义")
                     .icon(IconName::CornerDownRight)
                     .keys("f12"),
+                Command::new("edit.complete", "补全…")
+                    .icon(IconName::Lightbulb)
+                    .keys("ctrl-space"),
+                Command::new("edit.hover", "悬停文档…")
+                    .icon(IconName::CircleHelp)
+                    .keys(if mac {
+                        SharedString::from("cmd-shift-h")
+                    } else {
+                        SharedString::from("ctrl-shift-h")
+                    }),
+                Command::new("edit.restart_lsp", "重启语言服务器").icon(IconName::RefreshCw),
             ],
         )
         .group(
@@ -3701,6 +4727,32 @@ impl ElyCodeApp {
                     let _ = this.update(cx, |this, cx| this.set_glass(false, window, cx));
                 })
         };
+        let lsp_on = {
+            let this = this.clone();
+            Button::new("lsp-on", "开")
+                .size(ControlSize::Sm)
+                .variant(if self.settings.lsp_enabled {
+                    ButtonVariant::Subtle
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_lsp_enabled(true, cx));
+                })
+        };
+        let lsp_off = {
+            let this = this.clone();
+            Button::new("lsp-off", "关")
+                .size(ControlSize::Sm)
+                .variant(if self.settings.lsp_enabled {
+                    ButtonVariant::Ghost
+                } else {
+                    ButtonVariant::Subtle
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_lsp_enabled(false, cx));
+                })
+        };
         let sidebar_on = {
             let this = this.clone();
             Button::new("sidebar-on", "开")
@@ -3812,6 +4864,15 @@ impl ElyCodeApp {
                     .gap_1()
                     .child(sidebar_on)
                     .child(sidebar_off)
+                    .into_any_element(),
+            ))
+            .child(row(
+                "语言服务器",
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(lsp_on)
+                    .child(lsp_off)
                     .into_any_element(),
             ))
             .child(row(
@@ -4057,6 +5118,12 @@ impl Render for ElyCodeApp {
         if window.window_title() != title.as_str() {
             window.set_window_title(title.as_str());
         }
+        if std::mem::take(&mut self.focus_root) {
+            window.focus(&self.focus, cx);
+        }
+        if let Some(location) = self.pending_lsp_open.take() {
+            self.open_lsp_location(location, window, cx);
+        }
         if std::mem::take(&mut self.pending_focus) {
             let focus = self
                 .active
@@ -4166,6 +5233,15 @@ impl Render for ElyCodeApp {
             .on_action(cx.listener(|this, _: &GoToDefinition, window, cx| {
                 this.go_to_definition(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &Complete, window, cx| {
+                this.request_completion(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &HoverDocs, window, cx| {
+                this.request_hover(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &RestartLsp, window, cx| {
+                this.restart_lsp(window, cx)
+            }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && !matches!(&this.overlay, Overlay::None) {
                     this.overlay = Overlay::None;
@@ -4254,6 +5330,136 @@ fn extension_is(path: &Path, wanted: &str) -> bool {
 /// Colors for text an extension gave no language: none, as prose reads.
 fn no_highlights(_: &str, _: &App) -> Vec<(Range<usize>, Highlight)> {
     Vec::new()
+}
+
+fn lsp_position(value: Option<&Value>) -> Option<(u32, u32)> {
+    let value = value?;
+    let line = value.get("line")?.as_u64()? as u32;
+    let character = value.get("character")?.as_u64()? as u32;
+    Some((line, character))
+}
+
+fn diagnostic_severity(value: Option<&Value>) -> Severity {
+    match value.and_then(Value::as_u64) {
+        Some(1) => Severity::Danger,
+        Some(2) => Severity::Warning,
+        _ => Severity::Info,
+    }
+}
+
+fn completion_kind(value: Option<&Value>) -> SymbolKind {
+    match value.and_then(Value::as_u64) {
+        Some(2) | Some(4) => SymbolKind::Method,
+        Some(3) => SymbolKind::Function,
+        Some(5) => SymbolKind::Field,
+        Some(6) | Some(12) => SymbolKind::Variable,
+        Some(7) => SymbolKind::Struct,
+        Some(8) => SymbolKind::Trait,
+        Some(9) => SymbolKind::Module,
+        Some(10) => SymbolKind::Field,
+        Some(13) => SymbolKind::Enum,
+        Some(14) => SymbolKind::Keyword,
+        Some(15) => SymbolKind::Snippet,
+        Some(20) | Some(21) => SymbolKind::Constant,
+        Some(22) => SymbolKind::Struct,
+        Some(25) => SymbolKind::Trait,
+        _ => SymbolKind::Variable,
+    }
+}
+
+fn documentation(value: Option<&Value>) -> Option<String> {
+    match value? {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(object) => object
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    }
+}
+
+fn completion_items(result: &Value) -> Vec<CompletionItem> {
+    let items = match result {
+        Value::Array(items) => items.as_slice(),
+        Value::Object(object) => object
+            .get("items")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]),
+        _ => &[],
+    };
+    items
+        .iter()
+        .filter_map(|item| {
+            let label = item.get("label")?.as_str()?.to_string();
+            let mut completion = CompletionItem::new(
+                label,
+                completion_kind(item.get("kind")),
+            );
+            if let Some(detail) = item.get("detail").and_then(Value::as_str) {
+                completion = completion.detail(detail.to_string());
+            }
+            if let Some(docs) = documentation(item.get("documentation")) {
+                completion = completion.docs(docs);
+            }
+            Some(completion)
+        })
+        .take(300)
+        .collect()
+}
+
+fn hover_text(value: &Value) -> Option<String> {
+    let contents = value.get("contents")?;
+    let part = |value: &Value| match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Object(object) => object
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    };
+    match contents {
+        Value::Array(parts) => {
+            let text: Vec<String> = parts.iter().filter_map(part).collect();
+            (!text.is_empty()).then(|| text.join("\n\n"))
+        }
+        other => part(other),
+    }
+}
+
+fn split_hover(text: &str) -> (SharedString, Vec<SharedString>) {
+    let mut lines = text.lines();
+    let signature = lines
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let rest = text
+        .find(&signature)
+        .map(|at| text[at + signature.len()..].trim())
+        .unwrap_or("");
+    let docs = rest
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|paragraph| !paragraph.is_empty())
+        .map(|paragraph| SharedString::from(paragraph.to_string()))
+        .collect();
+    (signature.into(), docs)
+}
+
+fn location_from(value: &Value) -> Option<LspOpen> {
+    let value = match value {
+        Value::Array(items) => items.first()?,
+        other => other,
+    };
+    let uri = value.get("uri")?.as_str()?;
+    let range = value.get("range")?;
+    let (line, character) = lsp_position(range.get("start"))?;
+    Some(LspOpen {
+        path: lsp::path_from_uri(uri)?,
+        line,
+        character,
+    })
 }
 
 #[cfg(test)]

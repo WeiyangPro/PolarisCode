@@ -142,6 +142,10 @@ pub struct Settings {
     pub custom_light: Option<CustomPalette>,
     /// 深色模式的自定义主色。
     pub custom_dark: Option<CustomPalette>,
+    /// 是否启用 LSP。
+    pub lsp_enabled: bool,
+    /// LSP 服务器命令；空时使用 rust-analyzer。
+    pub lsp_command: String,
     /// The last folder opened, as a path.
     pub last_folder: Option<String>,
     /// Recently opened files, newest first, as absolute paths.
@@ -161,6 +165,8 @@ impl Default for Settings {
             background_opacity: 0.88,
             custom_light: None,
             custom_dark: None,
+            lsp_enabled: true,
+            lsp_command: "rust-analyzer".to_string(),
             last_folder: None,
             recent_files: Vec::new(),
         }
@@ -266,6 +272,8 @@ mod tests {
         assert!(settings.mono_font.is_none());
         assert!(settings.custom_light.is_none());
         assert!(settings.custom_dark.is_none());
+        assert!(settings.lsp_enabled);
+        assert_eq!(settings.lsp_command, "rust-analyzer");
         assert!(settings.last_folder.is_none());
         assert!(settings.recent_files.is_empty());
     }
