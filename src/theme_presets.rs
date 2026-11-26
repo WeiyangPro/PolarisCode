@@ -16,8 +16,10 @@ pub const CUSTOM_PREFIX: &str = "custom-";
 pub const ELY_LIGHT: &str = "ely-light";
 /// Ely 深色主题 id。
 pub const ELY_DARK: &str = "ely-dark";
-/// 自定义主题的编辑槽位：5 个语义色 + 16 个 ANSI 色。
-pub const CUSTOM_SLOTS: usize = 21;
+/// 自定义主题的编辑槽位：5 个语义色 + 16 个 ANSI 色 + 选中文字。
+pub const CUSTOM_SLOTS: usize = 22;
+/// 选中文字槽位。
+pub const CUSTOM_SELECTED_TEXT_SLOT: usize = 21;
 
 /// 一套可以直接套到界面上的主题。
 #[derive(Clone)]
@@ -32,7 +34,7 @@ pub struct ThemePreset {
     pub palette: Palette,
 }
 
-/// 用户创建的主题；颜色按 ELYTerminal 的 21 个槽位保存。
+/// 用户创建的主题；保留 ELYTerminal 的 21 个槽位，并增加选中文字色。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomTheme {
@@ -52,6 +54,9 @@ pub struct CustomTheme {
     pub selection: String,
     /// ANSI 0–15。
     pub ansi: [String; 16],
+    /// 选中状态的 UI 文字颜色；空时使用自动对比色。
+    #[serde(default)]
+    pub selected_text: String,
 }
 
 impl CustomTheme {
@@ -72,6 +77,8 @@ impl CustomTheme {
             cursor_text: text(base.palette.bg),
             selection: text(base.palette.selection),
             ansi: base.palette.ansi.map(text),
+            // 留空表示根据强调色自动选择黑/白；用户可在自定义主题里覆盖。
+            selected_text: String::new(),
         }
     }
 
@@ -83,13 +90,19 @@ impl CustomTheme {
             2 => &self.cursor,
             3 => &self.cursor_text,
             4 => &self.selection,
-            5..CUSTOM_SLOTS => &self.ansi[slot - 5],
+            5..=20 => &self.ansi[slot - 5],
+            CUSTOM_SELECTED_TEXT_SLOT => &self.selected_text,
             _ => panic!("自定义主题没有槽位 {slot}"),
         }
     }
 
     /// 某个槽位的颜色；无效时回退到白色。
     pub fn color(&self, slot: usize) -> Hsla {
+        if slot == CUSTOM_SELECTED_TEXT_SLOT && self.selected_text.trim().is_empty() {
+            return self
+                .preset()
+                .map_or(Hsla::white(), |theme| theme.palette.on_accent);
+        }
         hex(self.slot(slot)).unwrap_or(Hsla::white())
     }
 
@@ -102,7 +115,8 @@ impl CustomTheme {
             2 => self.cursor = value,
             3 => self.cursor_text = value,
             4 => self.selection = value,
-            5..CUSTOM_SLOTS => self.ansi[slot - 5] = value,
+            5..=20 => self.ansi[slot - 5] = value,
+            CUSTOM_SELECTED_TEXT_SLOT => self.selected_text = value,
             _ => panic!("自定义主题没有槽位 {slot}"),
         }
     }
@@ -124,11 +138,17 @@ impl CustomTheme {
             ansi,
         };
         let dark = colors.background.l < 0.5;
+        let mut palette = build_palette(&colors);
+        if !self.selected_text.trim().is_empty()
+            && let Ok(color) = hex(&self.selected_text)
+        {
+            palette.on_accent = color;
+        }
         Some(ThemePreset {
             id: SharedString::from(self.id.clone()),
             name: SharedString::from(self.name.clone()),
             dark,
-            palette: build_palette(&colors),
+            palette,
         })
     }
 }
@@ -156,6 +176,7 @@ pub const CUSTOM_SLOT_NAMES: [&str; CUSTOM_SLOTS] = [
     "ANSI 13",
     "ANSI 14",
     "ANSI 15",
+    "选中文字",
 ];
 
 /// 主题文件的清单：id、显示名、内嵌文本。
@@ -260,14 +281,6 @@ pub fn find_any(id: &str, custom: &[CustomTheme]) -> Option<ThemePreset> {
     find(id)
         .cloned()
         .or_else(|| custom.iter().find(|theme| theme.id == id)?.preset())
-}
-
-/// 系统外观决定是否使用单独的深色主题；否则使用主主题。
-pub fn chosen<'a>(theme: &'a str, dark_theme: Option<&'a str>, system: Mode) -> &'a str {
-    match (dark_theme, system) {
-        (Some(dark), Mode::Dark) => dark,
-        _ => theme,
-    }
 }
 
 /// 主题自身的明暗。
@@ -381,8 +394,9 @@ fn build_palette(colors: &TerminalColors) -> Palette {
     palette.surface = tone(0.055);
     palette.sunken = tone(0.09);
     palette.overlay = tone(0.13);
-    palette.hover = fg.opacity(0.08);
-    palette.active = fg.opacity(0.14);
+    palette.hover = tone(if dark { 0.07 } else { 0.05 });
+    // 选中背景是实色微调，不是半透明浅色叠层，避免浅色文字落在浅色高亮上。
+    palette.active = tone(if dark { 0.13 } else { 0.1 });
     palette.border = tone(0.17);
     palette.border_strong = tone(0.32);
     palette.fg = fg;
@@ -448,7 +462,8 @@ fn build_palette(colors: &TerminalColors) -> Palette {
 #[cfg(test)]
 mod tests {
     use super::{
-        CUSTOM_SLOTS, CustomTheme, ELY_DARK, ELY_LIGHT, all, chosen, find, find_any, mode_of, valid,
+        CUSTOM_SELECTED_TEXT_SLOT, CustomTheme, ELY_DARK, ELY_LIGHT, all, find, find_any, mode_of,
+        valid,
     };
     use ely_gpui_component::theme::Mode;
     use std::collections::BTreeSet;
@@ -467,12 +482,9 @@ mod tests {
     }
 
     #[test]
-    fn the_separate_dark_slot_is_chosen_by_the_system() {
+    fn each_theme_names_its_own_mode() {
         assert!(find(ELY_LIGHT).is_some_and(|theme| !theme.dark));
         assert!(find(ELY_DARK).is_some_and(|theme| theme.dark));
-        assert_eq!(chosen(ELY_LIGHT, None, Mode::Dark), ELY_LIGHT);
-        assert_eq!(chosen(ELY_LIGHT, Some(ELY_DARK), Mode::Dark), ELY_DARK);
-        assert_eq!(chosen(ELY_LIGHT, Some(ELY_DARK), Mode::Light), ELY_LIGHT);
         assert_eq!(mode_of(find(ELY_DARK).expect("深色")), Mode::Dark);
         assert_eq!(mode_of(find(ELY_LIGHT).expect("浅色")), Mode::Light);
     }
@@ -482,7 +494,11 @@ mod tests {
         let mut custom = CustomTheme::from_ely_dark(&[], "自定义主题 1".to_string());
         assert_eq!(custom.id, "custom-1");
         assert_eq!(custom.slot(0), custom.background.as_str());
-        assert_eq!(custom.slot(CUSTOM_SLOTS - 1), custom.ansi[15].as_str());
+        assert_eq!(custom.slot(20), custom.ansi[15].as_str());
+        assert_eq!(
+            custom.slot(CUSTOM_SELECTED_TEXT_SLOT),
+            custom.selected_text.as_str()
+        );
         custom.set(0, super::hex("#123456").expect("颜色"));
         assert_eq!(custom.slot(0), "#123456");
         let preset = custom.preset().expect("主题可解析");
@@ -497,5 +513,18 @@ mod tests {
         );
         let next = CustomTheme::from_ely_dark(std::slice::from_ref(&custom), "二".to_string());
         assert_eq!(next.id, "custom-2");
+    }
+
+    #[test]
+    fn selected_text_reaches_the_on_accent_color() {
+        let mut custom = CustomTheme::from_ely_dark(&[], "对比度".to_string());
+        let chosen = super::hex("#123456").expect("颜色");
+        custom.set(CUSTOM_SELECTED_TEXT_SLOT, chosen);
+        let preset = custom.preset().expect("主题可解析");
+        assert_eq!(preset.palette.on_accent, chosen);
+        assert_eq!(custom.color(CUSTOM_SELECTED_TEXT_SLOT), chosen);
+        custom.selected_text.clear();
+        let fallback = custom.preset().expect("主题仍可解析");
+        assert_ne!(fallback.palette.on_accent, chosen);
     }
 }

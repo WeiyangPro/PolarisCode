@@ -51,10 +51,8 @@ pub struct Settings {
     pub background_image: Option<String>,
     /// 背景图片与半透明面板的透明度，0.2–1.0。
     pub background_opacity: f32,
-    /// 主主题 id；打开单独的深色主题时用于系统浅色外观。
+    /// 当前主题 id；主题自身决定明暗。
     pub theme: String,
-    /// 单独的深色主题 id；`None` 表示系统深色时也用主主题。
-    pub dark_theme: Option<String>,
     /// 用户用 Ely Terminal 方式创建的主题。
     pub custom_themes: Vec<CustomTheme>,
     /// 是否启用 LSP。
@@ -85,7 +83,6 @@ impl Default for Settings {
             background_image: None,
             background_opacity: 0.88,
             theme: ELY_DARK.to_string(),
-            dark_theme: None,
             custom_themes: Vec::new(),
             lsp_enabled: true,
             lsp_command: "rust-analyzer".to_string(),
@@ -124,13 +121,6 @@ impl Settings {
     pub fn normalize(&mut self) {
         if self.theme.trim().is_empty() || !valid(&self.theme, &self.custom_themes) {
             self.theme = ELY_DARK.to_string();
-        }
-        if self
-            .dark_theme
-            .as_deref()
-            .is_some_and(|id| !valid(id, &self.custom_themes))
-        {
-            self.dark_theme = None;
         }
         self.editor_font_px = nearest(self.editor_font_px, &EDITOR_FONT_SIZES);
         self.ui_font_px = nearest(self.ui_font_px, &UI_FONT_SIZES);
@@ -206,7 +196,6 @@ mod tests {
         assert!(settings.ui_font.is_none());
         assert!(settings.mono_font.is_none());
         assert_eq!(settings.theme, "ely-dark");
-        assert!(settings.dark_theme.is_none());
         assert!(settings.custom_themes.is_empty());
         assert!(settings.lsp_enabled);
         assert_eq!(settings.lsp_command, "rust-analyzer");
@@ -230,7 +219,6 @@ mod tests {
     fn broken_theme_ids_and_font_sizes_are_normalized() {
         let mut settings = Settings {
             theme: "not-a-theme".to_string(),
-            dark_theme: Some("also-missing".to_string()),
             editor_font_px: 99.0,
             ui_font_px: 0.1,
             background_opacity: -1.0,
@@ -238,7 +226,6 @@ mod tests {
         };
         settings.normalize();
         assert_eq!(settings.theme, "ely-dark");
-        assert!(settings.dark_theme.is_none());
         assert!((settings.editor_font_px - 24.0).abs() < f32::EPSILON);
         assert!((settings.ui_font_px - 12.0).abs() < f32::EPSILON);
         assert!((settings.background_opacity - 0.2).abs() < f32::EPSILON);
