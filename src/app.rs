@@ -500,8 +500,8 @@ pub struct ElyCodeApp {
     focus_root: bool,
     /// 文件操作完成后在下一次有窗口时打开的路径。
     pending_open_path: Option<PathBuf>,
-    /// 打开文件/新建文本前需要先切换的工作区。
-    pending_workspace: Option<PathBuf>,
+    /// 恢复会话时为真，避免把还原的标签页当成新的“最近项目”。
+    suppress_project_history: bool,
     cursor_trail: Option<CursorTrail>,
     trail_last: Option<TrailPoint>,
     trail_generation: u64,
@@ -620,7 +620,7 @@ impl ElyCodeApp {
             pending_lsp_open: None,
             focus_root: false,
             pending_open_path: None,
-            pending_workspace: None,
+            suppress_project_history: false,
             cursor_trail: None,
             trail_last: None,
             trail_generation: 0,
@@ -655,18 +655,20 @@ impl ElyCodeApp {
         if let Some(root) = workspace {
             app.load_workspace(root, true, cx);
         }
+        // 在打开启动文件之前记下会话；打开它会立刻刷新 session，不能覆盖待恢复的标签。
+        let saved_session = app.settings.session.clone();
         if let Some(file) = initial_file {
             app.open_path(file, window, cx, true, false);
         }
         if restore_session {
-            let saved = app.settings.session.clone();
-            for file in saved.open_files {
+            app.suppress_project_history = true;
+            for file in saved_session.open_files {
                 let path = PathBuf::from(file);
                 if path.is_file() {
                     app.open_path(path, window, cx, true, false);
                 }
             }
-            if let Some(active) = saved.active_file {
+            if let Some(active) = saved_session.active_file {
                 if let Some(ix) = app
                     .docs
                     .iter()
@@ -675,6 +677,7 @@ impl ElyCodeApp {
                     app.activate(ix, window, cx);
                 }
             }
+            app.suppress_project_history = false;
         }
         app
     }
@@ -756,6 +759,10 @@ impl ElyCodeApp {
         self.tree = Some(FileTree::new(root.clone()));
         self.settings.last_folder = Some(root.to_string_lossy().to_string());
         self.remember_project(&root, true);
+        self.settings.last_project = Some(RecentProject {
+            path: root.to_string_lossy().to_string(),
+            is_dir: true,
+        });
         self.settings.sidebar = true;
         let name = folder_name(&root);
         self.workspace = Some(root);
@@ -821,7 +828,7 @@ impl ElyCodeApp {
                 self.docs[ix].preview = false;
             }
             self.activate(ix, window, cx);
-            self.remember_project(&path, false);
+            self.remember_opened_file(&path);
             self.remember_session();
             self.persist();
             cx.notify();
@@ -890,7 +897,7 @@ impl ElyCodeApp {
         let ix = self.docs.len() - 1;
         self.activate(ix, window, cx);
         self.remember_recent(&path);
-        self.remember_project(&path, false);
+        self.remember_opened_file(&path);
         self.remember_session();
         self.persist();
         if !quiet {
@@ -1703,6 +1710,12 @@ impl ElyCodeApp {
         self.settings
             .recent_projects
             .retain(|project| seen.insert(project.path.clone()));
+        if let Some(last) = &mut self.settings.last_project {
+            let path = PathBuf::from(&last.path);
+            if path.starts_with(old) {
+                last.path = remap_path(&path, old, new).to_string_lossy().to_string();
+            }
+        }
     }
 
     /// 把条目送入系统回收站；阻塞的 Shell 调用放在后台线程。
@@ -2011,7 +2024,7 @@ impl ElyCodeApp {
         self.lsp_open_document(&path, language_id.as_ref(), &lsp_text, cx);
         self.refresh_index();
         self.remember_recent(&path);
-        self.remember_project(&path, false);
+        self.remember_opened_file(&path);
         self.remember_session();
         self.persist();
         self.project_symbols = None;
@@ -2061,7 +2074,7 @@ impl ElyCodeApp {
         self.open_prompt(PromptKind::OpenFolder, initial, "文件夹路径", window, cx);
     }
 
-    /// 用系统对话框选择一个文件，并切换到它所在的目录后打开。
+    /// 用系统对话框选择一个独立文件；不把它的父目录当成新项目。
     fn choose_file(&mut self, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
@@ -2073,7 +2086,6 @@ impl ElyCodeApp {
             Ok(Ok(Some(paths))) => {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |this, cx| {
-                        this.pending_workspace = path.parent().map(Path::to_path_buf);
                         this.pending_open_path = Some(path);
                         this.settings.sidebar = true;
                         cx.notify();
@@ -2138,7 +2150,6 @@ impl ElyCodeApp {
                 };
                 let _ = this.update(cx, |this, cx| match result {
                     Ok(()) => {
-                        this.pending_workspace = path.parent().map(Path::to_path_buf);
                         this.pending_open_path = Some(path);
                         this.settings.sidebar = true;
                         cx.notify();
@@ -2297,6 +2308,18 @@ impl ElyCodeApp {
             .recent_projects
             .insert(0, RecentProject { path: text, is_dir });
         self.settings.recent_projects.truncate(50);
+    }
+
+    /// 文件只有在没有打开目录时才算一个独立“项目”；目录内的文件不污染最近项目。
+    fn remember_opened_file(&mut self, path: &Path) {
+        if self.suppress_project_history || self.workspace.is_some() {
+            return;
+        }
+        self.remember_project(path, false);
+        self.settings.last_project = Some(RecentProject {
+            path: path.to_string_lossy().to_string(),
+            is_dir: false,
+        });
     }
 
     /// 保存当前标签页顺序与活动文件，供“上次编辑”启动模式恢复。
@@ -7772,9 +7795,6 @@ impl ElyCodeApp {
                             this.set_notice("目录不存在，已从最近项目移除", true, cx);
                         }
                     } else if open_path.is_file() {
-                        if let Some(parent) = open_path.parent() {
-                            this.load_workspace(parent.to_path_buf(), true, cx);
-                        }
                         this.open_path(open_path.clone(), window, cx, false, false);
                     } else {
                         this.remove_project_record(&open_path, cx);
@@ -8233,9 +8253,6 @@ impl Render for ElyCodeApp {
         }
         if let Some(location) = self.pending_lsp_open.take() {
             self.open_lsp_location(location, window, cx);
-        }
-        if let Some(root) = self.pending_workspace.take() {
-            self.load_workspace(root, true, cx);
         }
         if let Some(path) = self.pending_open_path.take() {
             self.open_path(path, window, cx, false, false);

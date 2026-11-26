@@ -81,15 +81,27 @@ fn main() {
                 (None, None, false)
             }
             settings::StartupMode::LastSession => {
-                // 上次编辑：只按最后目录恢复；目录失效则回退到未打开状态。
-                let last = settings
-                    .last_folder
+                // 上次编辑：恢复最后操作的目录或独立文件；目标失效则回退。
+                match settings
+                    .last_project
                     .as_ref()
-                    .map(PathBuf::from)
-                    .filter(|folder| folder.is_dir());
-                match last {
-                    Some(root) => (Some(root), None, true),
-                    None => (None, None, false),
+                    .map(|project| (PathBuf::from(&project.path), project.is_dir))
+                {
+                    Some((path, true)) if path.is_dir() => (Some(path), None, true),
+                    Some((path, false)) if path.is_file() => (None, Some(path), true),
+                    Some(_) => (None, None, false),
+                    None => {
+                        // 兼容旧设置文件：没有 last_project 时沿用 last_folder。
+                        let last = settings
+                            .last_folder
+                            .as_ref()
+                            .map(PathBuf::from)
+                            .filter(|folder| folder.is_dir());
+                        match last {
+                            Some(root) => (Some(root), None, true),
+                            None => (None, None, false),
+                        }
+                    }
                 }
             }
         },

@@ -75,6 +75,8 @@ pub struct Settings {
     pub startup: StartupMode,
     /// 最近打开的目录和文件，最新的在前。
     pub recent_projects: Vec<RecentProject>,
+    /// 最后一次打开的工作环境：目录，或独立的文件。
+    pub last_project: Option<RecentProject>,
     /// 上次编辑的标签页和活动文件。
     pub session: EditorSession,
     /// 编辑器代码字号，单位为 px。
@@ -119,6 +121,7 @@ impl Default for Settings {
             sidebar: true,
             startup: StartupMode::Home,
             recent_projects: Vec::new(),
+            last_project: None,
             session: EditorSession::default(),
             editor_font_px: 13.0,
             ui_font_px: 13.0,
@@ -179,6 +182,12 @@ impl Settings {
             project.path = project.path.trim().to_string();
         }
         self.recent_projects.truncate(50);
+        if let Some(last) = &mut self.last_project {
+            last.path = last.path.trim().to_string();
+            if last.path.is_empty() {
+                self.last_project = None;
+            }
+        }
         let mut files = std::collections::HashSet::new();
         self.session
             .open_files
