@@ -11,17 +11,13 @@ mod theme_presets;
 
 use std::path::PathBuf;
 
-use ely_gpui_component::{
-    Assets,
-    theme::{ActiveTheme, Mode, Theme},
-};
+use ely_gpui_component::{Assets, theme::ActiveTheme};
 use gpui::{
     App, AppContext as _, Bounds, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowOptions, px, size,
 };
 
 use app::{APP_ID, ElyCodeApp, TITLE};
-use settings::ThemeChoice;
 
 /// 窗口后端。Linux 上优先请求 Wayland，其次是 X11。
 #[cfg(target_os = "linux")]
@@ -83,11 +79,6 @@ fn main() {
             None,
         ),
     };
-    let initial_mode = match settings.theme {
-        ThemeChoice::Light => Some(Mode::Light),
-        ThemeChoice::Dark => Some(Mode::Dark),
-        ThemeChoice::System => None,
-    };
     let has_wallpaper = settings
         .background_image
         .as_deref()
@@ -104,9 +95,6 @@ fn main() {
         ely_gpui_component::init(cx).expect("Ely failed to start");
         // Ely 内置组件（查找框、命令面板、编辑器输入框等）默认使用简体中文。
         cx.set_global(ely_gpui_component::i18n::I18n::new("zh-CN"));
-        if let Some(mode) = initial_mode {
-            Theme::set_mode_now(mode, cx);
-        }
         ElyCodeApp::bind_keys(cx);
         cx.set_app_identity(APP_ID, TITLE);
 

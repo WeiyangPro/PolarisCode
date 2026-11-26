@@ -7,17 +7,28 @@ use ely_gpui_component::theme::{Density, Palette};
 use gpui::{Hsla, rgb};
 use serde::{Deserialize, Serialize};
 
-/// 用户选择的主题。`System` 跟随窗口的外观。
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ThemeChoice {
-    /// 浅色背景上的深色文字。
-    Light,
-    /// 深色背景上的浅色文字。
-    Dark,
-    /// 跟随窗口的系统外观。
-    #[default]
-    System,
+/// 界面字号档位，单位为 px；与 ELYTerminal 的界面字号范围一致。
+pub const UI_FONT_SIZES: [f32; 5] = [12.0, 13.0, 14.0, 15.0, 16.0];
+/// 编辑器代码字号档位，单位为 px。
+pub const EDITOR_FONT_SIZES: [f32; 10] =
+    [10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 24.0];
+/// Ely 的界面基准字号（`TextSize::Base`）。
+pub const UI_BASE_PX: f32 = 13.0;
+/// Ely 编辑器的代码基准字号（`TextSize::Sm`）。
+pub const CODE_BASE_PX: f32 = 12.0;
+
+/// 取离 `value` 最近的档位，避免手改设置后下拉框没有选中项。
+fn nearest(value: f32, choices: &[f32]) -> f32 {
+    choices
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            (a - value)
+                .abs()
+                .partial_cmp(&(b - value).abs())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .unwrap_or(value)
 }
 
 /// 保存下来的界面密度；与 Ely 的 `Density` 一一对应。
@@ -202,14 +213,14 @@ impl CustomPalette {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// 在设置中选择的主题。
-    pub theme: ThemeChoice,
     /// 窗口及其部件是否透出桌面。
     pub glass: bool,
     /// 资源管理器栏是否打开。
     pub sidebar: bool,
-    /// 相对于 Ely 基准的编辑器文字大小，介于 0.8 和 1.6 之间。
-    pub editor_scale: f32,
+    /// 编辑器代码字号，单位为 px。
+    pub editor_font_px: f32,
+    /// 界面字号，单位为 px。
+    pub ui_font_px: f32,
     /// 界面字体族；`None` 用 Ely 的 Inter。
     pub ui_font: Option<String>,
     /// 代码字体族；`None` 用 Ely 的 JetBrains Mono。
@@ -222,10 +233,8 @@ pub struct Settings {
     pub custom_light: Option<CustomPalette>,
     /// 深色模式的自定义主色。
     pub custom_dark: Option<CustomPalette>,
-    /// 浅色模式选中的预设主题 id；`custom` 使用 `custom_light`。
-    pub light_theme: String,
-    /// 深色模式选中的预设主题 id；`custom` 使用 `custom_dark`。
-    pub dark_theme: String,
+    /// 当前主题 id；`ely-auto` 跟随系统，`custom-light` / `custom-dark` 使用自定义色。
+    pub theme_id: String,
     /// 是否启用 LSP。
     pub lsp_enabled: bool,
     /// LSP 服务器命令；空时使用 rust-analyzer。
@@ -240,8 +249,6 @@ pub struct Settings {
     pub ui_density: ThemeDensity,
     /// 主题编辑器的圆角缩放。
     pub ui_radius_scale: f32,
-    /// 主题编辑器的界面字号缩放。
-    pub ui_font_scale: f32,
     /// 是否开启高对比度。
     pub ui_high_contrast: bool,
     /// 是否减少动效。
@@ -255,18 +262,17 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: ThemeChoice::System,
             glass: true,
             sidebar: true,
-            editor_scale: 1.0,
+            editor_font_px: 13.0,
+            ui_font_px: 13.0,
             ui_font: None,
             mono_font: None,
             background_image: None,
             background_opacity: 0.88,
             custom_light: None,
             custom_dark: None,
-            light_theme: "ely-light".to_string(),
-            dark_theme: "ely-dark".to_string(),
+            theme_id: "ely-auto".to_string(),
             lsp_enabled: true,
             lsp_command: "rust-analyzer".to_string(),
             cursor_trail: true,
@@ -274,7 +280,6 @@ impl Default for Settings {
             smooth_scroll: true,
             ui_density: ThemeDensity::Standard,
             ui_radius_scale: 1.0,
-            ui_font_scale: 1.0,
             ui_high_contrast: false,
             ui_reduced_motion: false,
             last_folder: None,
@@ -307,20 +312,16 @@ pub fn config_path() -> Option<PathBuf> {
 impl Settings {
     /// 修正旧设置或手改设置里的越界值，避免把无效主题/尺寸带进渲染。
     pub fn normalize(&mut self) {
-        if self.light_theme.trim().is_empty()
-            || (self.light_theme == "custom" && self.custom_light.is_none())
+        if self.theme_id.trim().is_empty()
+            || (self.theme_id == "custom-light" && self.custom_light.is_none())
+            || (self.theme_id == "custom-dark" && self.custom_dark.is_none())
         {
-            self.light_theme = "ely-light".to_string();
+            self.theme_id = "ely-auto".to_string();
         }
-        if self.dark_theme.trim().is_empty()
-            || (self.dark_theme == "custom" && self.custom_dark.is_none())
-        {
-            self.dark_theme = "ely-dark".to_string();
-        }
-        self.editor_scale = self.editor_scale.clamp(0.8, 1.6);
+        self.editor_font_px = nearest(self.editor_font_px, &EDITOR_FONT_SIZES);
+        self.ui_font_px = nearest(self.ui_font_px, &UI_FONT_SIZES);
         self.background_opacity = self.background_opacity.clamp(0.2, 1.0);
         self.ui_radius_scale = self.ui_radius_scale.clamp(0.0, 2.0);
-        self.ui_font_scale = self.ui_font_scale.clamp(0.85, 1.3);
     }
 }
 
@@ -378,7 +379,7 @@ pub fn save(settings: &Settings) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CustomPalette, Settings, ThemeChoice};
+    use super::{CustomPalette, Settings};
     use ely_gpui_component::theme::Palette;
     use gpui::Hsla;
 
@@ -390,10 +391,10 @@ mod tests {
     #[test]
     fn defaults_are_a_system_theme_with_glass_and_no_folder() {
         let settings = Settings::default();
-        assert_eq!(settings.theme, ThemeChoice::System);
         assert!(settings.glass);
         assert!(settings.sidebar);
-        assert!((settings.editor_scale - 1.0).abs() < f32::EPSILON);
+        assert!((settings.editor_font_px - 13.0).abs() < f32::EPSILON);
+        assert!((settings.ui_font_px - 13.0).abs() < f32::EPSILON);
         assert!((settings.background_opacity - 0.88).abs() < f32::EPSILON);
         assert!(settings.background_image.is_none());
         assert!(settings.ui_font.is_none());
@@ -405,11 +406,9 @@ mod tests {
         assert!(settings.cursor_trail);
         assert!(settings.cursor_glide);
         assert!(settings.smooth_scroll);
-        assert_eq!(settings.light_theme, "ely-light");
-        assert_eq!(settings.dark_theme, "ely-dark");
+        assert_eq!(settings.theme_id, "ely-auto");
         assert_eq!(settings.ui_density, super::ThemeDensity::Standard);
         assert!((settings.ui_radius_scale - 1.0).abs() < f32::EPSILON);
-        assert!((settings.ui_font_scale - 1.0).abs() < f32::EPSILON);
         assert!(!settings.ui_high_contrast);
         assert!(!settings.ui_reduced_motion);
         assert!(settings.last_folder.is_none());
@@ -417,45 +416,43 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_theme_field_reads_the_default() {
+    fn a_missing_settings_field_reads_the_default() {
         let settings: Settings = serde_json::from_str(r#"{"glass": false}"#).expect("JSON reads");
-        assert_eq!(settings.theme, ThemeChoice::System);
         assert!(!settings.glass);
         assert!(settings.sidebar);
         assert!((settings.background_opacity - 0.88).abs() < f32::EPSILON);
+        assert!((settings.editor_font_px - 13.0).abs() < f32::EPSILON);
     }
 
     #[test]
-    fn broken_theme_slots_and_dimensions_are_normalized() {
+    fn broken_theme_slots_and_font_sizes_are_normalized() {
         let mut settings = Settings {
-            light_theme: "custom".to_string(),
-            dark_theme: String::new(),
-            editor_scale: 9.0,
+            theme_id: "custom-light".to_string(),
+            editor_font_px: 99.0,
+            ui_font_px: 0.1,
             background_opacity: -1.0,
             ui_radius_scale: 5.0,
-            ui_font_scale: 0.1,
             ..Settings::default()
         };
         settings.normalize();
-        assert_eq!(settings.light_theme, "ely-light");
-        assert_eq!(settings.dark_theme, "ely-dark");
-        assert!((settings.editor_scale - 1.6).abs() < f32::EPSILON);
+        assert_eq!(settings.theme_id, "ely-auto");
+        assert!((settings.editor_font_px - 24.0).abs() < f32::EPSILON);
+        assert!((settings.ui_font_px - 12.0).abs() < f32::EPSILON);
         assert!((settings.background_opacity - 0.2).abs() < f32::EPSILON);
         assert!((settings.ui_radius_scale - 2.0).abs() < f32::EPSILON);
-        assert!((settings.ui_font_scale - 0.85).abs() < f32::EPSILON);
     }
 
     #[test]
-    fn every_choice_round_trips_through_json() {
-        for choice in [ThemeChoice::Light, ThemeChoice::Dark, ThemeChoice::System] {
-            let settings = Settings {
-                theme: choice,
-                ..Settings::default()
-            };
-            let text = serde_json::to_string(&settings).expect("JSON writes");
-            let back: Settings = serde_json::from_str(&text).expect("JSON reads");
-            assert_eq!(back.theme, choice);
-        }
+    fn font_sizes_round_trip_through_json() {
+        let settings = Settings {
+            editor_font_px: 16.0,
+            ui_font_px: 15.0,
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&settings).expect("JSON writes");
+        let back: Settings = serde_json::from_str(&text).expect("JSON reads");
+        assert_eq!(back.editor_font_px, 16.0);
+        assert_eq!(back.ui_font_px, 15.0);
     }
 
     #[test]

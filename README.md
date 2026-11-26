@@ -45,7 +45,7 @@ ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个窗口�
 | 搜索 | 工作区内容搜索（防抖 + 后台扫描 + 结果上限）、当前文件符号大纲、工作区符号面板 |
 | 导航 | 快速打开文件、命令面板、F12 启发式转到定义、启动参数直接打开文件或文件夹 |
 | LSP | `rust-analyzer`：诊断、补全、悬停文档、转到定义；语言服务器不可用时自动退回本地补全/符号索引 |
-| 外观 | 左侧分类 + 右侧详情的设置窗口：浅色/深色/跟随系统、14 套预设主题卡片、自定义主题入口、标准开关、界面/代码字体、背景图片、背景不透明度、毛玻璃、编辑器字号与界面几何 |
+| 外观 | 左侧分类 + 右侧详情的设置窗口：主题自身决定明暗、Ely 自动主题跟随系统、14 套预设主题卡片、自定义主题入口、标准开关、界面/代码字体、px 字号档位、背景图片、背景不透明度、毛玻璃与界面几何 |
 | 设置 | 外观设置 / 编辑器设置两个模块，后续可继续加栏目；侧栏开关留在顶栏，顶栏不再放主题/明暗/毛玻璃按钮 |
 | 状态栏 | 工作区、文件数、语言、行列号、UTF-8、LF、未保存标记、诊断数量、LSP 状态、操作提示 |
 
@@ -185,7 +185,6 @@ cargo clippy --all-targets
 | `Ctrl/Cmd+W` | 关闭当前标签页 |
 | `Ctrl/Cmd+B` | 折叠 / 展开侧栏 |
 | `Ctrl/Cmd+,` | 设置 |
-| `Ctrl/Cmd+Shift+L` | 切换亮 / 暗主题 |
 | `Ctrl/Cmd+Shift+G` | 切换毛玻璃（窗口透明 / 不透明） |
 | `Ctrl/Cmd+Q` | 退出 |
 | `Esc` | 关闭当前浮层（命令面板、提示框、设置） |
@@ -196,10 +195,10 @@ cargo clippy --all-targets
 
 设置是一个大尺寸弹窗：左侧是模块列表，右侧是可滚动的详细设置。当前模块：
 
-- **外观设置**：浅色 / 深色 / 跟随系统；当前模式下的主题卡片网格；自定义主题入口；毛玻璃、背景图片、背景不透明度。
-- **编辑器设置**：界面字体、代码字体、编辑器字号、光标滑动、光标拖尾、平滑滚动、语言服务器。
+- **外观设置**：主题自身决定明暗；Ely（跟随系统）自动在 Ely Light / Ely Dark 间切换；普通主题卡片选中后直接切换到它自己的浅色或深色；自定义主题入口；毛玻璃、背景图片、背景不透明度。
+- **编辑器设置**：界面字体、代码字体、界面字号（12–16 px 档位）、代码字号（10–24 px 档位）、光标滑动、光标拖尾、平滑滚动、语言服务器。
 
-主题预设来自 ELYTerminal 的配色集合：Ely Light、Ely Dark、Catppuccin Latte / Frappé / Macchiato / Mocha、Tokyo Night、Dracula、Nord、Gruvbox Dark、Rosé Pine、Solarized Light、One Light、Kanagawa Wave。浅色和深色模式可以各选一套；跟随系统时两组都会显示。
+主题预设来自 ELYTerminal 的配色集合：Ely Light、Ely Dark、Catppuccin Latte / Frappé / Macchiato / Mocha、Tokyo Night、Dracula、Nord、Gruvbox Dark、Rosé Pine、Solarized Light、One Light、Kanagawa Wave。除“Ely（跟随系统）”外，每张主题卡片自带明暗：选择浅色主题就切到浅色界面，选择深色主题就切到深色界面，不再单独提供深色/浅色/跟随系统选项。设置“恢复 Ely 主题”会切回跟随系统的 Ely 自动主题，由系统决定使用 Ely Light 还是 Ely Dark。
 
 “自定义主题”会从当前主题的主色开始，允许修改 12 个主色、界面密度、圆角、界面字号、高对比度和减少动效。
 
@@ -217,18 +216,17 @@ cargo clippy --all-targets
 
 ```json
 {
-  "theme": "system",
   "glass": true,
   "sidebar": true,
-  "editor_scale": 1.0,
+  "editor_font_px": 13.0,
+  "ui_font_px": 13.0,
   "ui_font": null,
   "mono_font": null,
   "background_image": null,
   "background_opacity": 0.88,
   "custom_light": null,
   "custom_dark": null,
-  "light_theme": "ely-light",
-  "dark_theme": "ely-dark",
+  "theme_id": "ely-auto",
   "lsp_enabled": true,
   "lsp_command": "rust-analyzer",
   "cursor_trail": true,
@@ -236,7 +234,6 @@ cargo clippy --all-targets
   "smooth_scroll": true,
   "ui_density": "standard",
   "ui_radius_scale": 1.0,
-  "ui_font_scale": 1.0,
   "ui_high_contrast": false,
   "ui_reduced_motion": false,
   "last_folder": "C:\\Projects\\SomeProject",
@@ -244,7 +241,7 @@ cargo clippy --all-targets
 }
 ```
 
-删除该文件即可回到默认设置（跟随系统、Ely Light/Dark、玻璃开、侧栏开、100% 字号、LSP 开、光标滑动/拖尾开、平滑滚动开）。
+删除该文件即可回到默认设置（Ely 自动主题、13 px 界面/代码字号、玻璃开、侧栏开、LSP 开、光标滑动/拖尾开、平滑滚动开）。
 
 ## 源码结构
 
@@ -275,6 +272,8 @@ assets/themes/ ELYTerminal 的主题色文件（MIT，见 LICENSE）
 - 没有调试器、Git 面板、插件系统和多语言 LSP 管理。
 - 文件内替换按字面文本写入，不展开正则捕获组；工作区搜索默认不区分大小写，结果最多 500 条 / 4000 个文件。
 - 符号大纲、工作区符号和启发式转到定义是行级正则提取，不理解作用域、重载或类型；F12 在 LSP 不可用时会退回它。
+- 主题决定界面明暗：选择浅色主题会切到浅色，选择深色主题会切到深色；只有“Ely（跟随系统）”会随系统外观自动切换。设置里不再有手动深色/浅色/跟随系统选项。
+- 字号使用 px 档位：界面字号 12–16 px，代码字号 10–24 px。代码字号按绝对 px 计算，调整界面字号时会同步换算编辑器缩放，保持代码字号不变。
 - 光标滑动与拖尾是叠加在 Ely `CodeEditor` 上的一层自绘动画：滑动期间（90ms）暂时隐藏原生光标并绘制 smoothstep 移动的光标，结束后恢复原生光标；位置按等宽字符估算，含 Tab 或宽字符的行可能有少量偏差。跨 8 行以上或 480 像素以上的跳转直接跳转，不做滑动/拖尾。
 - 滚轮由应用自己截获并缓动滚动，支持鼠标滚轮和触控板像素滚动；`Shift+滚轮` 仍交给编辑器做水平滚动。小地图已关闭，避免滚动时对整篇文件逐行着色。
 - 背景图片会透过标题栏、侧栏、标签栏、编辑区和状态栏的半透明表面显示；编辑区透明度跟随“背景不透明度”滑杆，亮度较高的图片下文字对比度会下降，可调低图片不透明度或关闭玻璃。

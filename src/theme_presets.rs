@@ -11,12 +11,16 @@ use gpui::{Hsla, Rgba};
 
 use crate::settings::CustomPalette;
 
+/// 跟随系统的 Ely 自动主题。
+pub const AUTO: &str = "ely-auto";
 /// 浅色模式默认主题。
 pub const LIGHT_DEFAULT: &str = "ely-light";
 /// 深色模式默认主题。
 pub const DARK_DEFAULT: &str = "ely-dark";
-/// 自定义主题的保留 id。
-pub const CUSTOM: &str = "custom";
+/// 自定义浅色主题。
+pub const CUSTOM_LIGHT: &str = "custom-light";
+/// 自定义深色主题。
+pub const CUSTOM_DARK: &str = "custom-dark";
 
 /// 一套可以直接套到界面上的主题。
 #[derive(Clone)]
@@ -136,23 +140,61 @@ pub fn base(mode: Mode) -> Palette {
     }
 }
 
-/// 解析设置里保存的主题 id，得到当前模式应使用的完整调色板。
-///
-/// `custom` 只在 id 为 [`CUSTOM`] 时参与；无效 id 回退到 Ely 对应模式。
-pub fn resolve(id: &str, mode: Mode, custom: Option<&CustomPalette>) -> Palette {
-    if id == CUSTOM {
-        let base = base(mode);
-        return custom.map_or(base.clone(), |palette| palette.apply(base));
-    }
-    match find(id) {
-        Some(theme) if theme.dark == (mode == Mode::Dark) => theme.palette.clone(),
-        _ => base(mode),
+/// 主题自身的明暗；自动主题取系统外观。
+pub fn mode_of(id: &str, system: Mode) -> Mode {
+    match id {
+        AUTO => system,
+        CUSTOM_LIGHT => Mode::Light,
+        CUSTOM_DARK => Mode::Dark,
+        _ => match find(id) {
+            Some(theme) if theme.dark => Mode::Dark,
+            Some(_) => Mode::Light,
+            None => system,
+        },
     }
 }
 
-/// 主题 id 是否可用于某个模式；自定义主题总是允许。
-pub fn valid_for(id: &str, dark: bool) -> bool {
-    id == CUSTOM || find(id).is_some_and(|theme| theme.dark == dark)
+/// 解析设置里保存的主题 id，得到应使用的模式与完整调色板。
+///
+/// `ely-auto` 跟随系统并使用 Ely 对应浅色/深色调色板；`custom-light` /
+/// `custom-dark` 使用保存的自定义主色。无效 id 回退到 Ely 自动主题。
+pub fn resolve(
+    id: &str,
+    system: Mode,
+    custom_light: Option<&CustomPalette>,
+    custom_dark: Option<&CustomPalette>,
+) -> (Mode, Palette) {
+    match id {
+        AUTO => (system, base(system)),
+        CUSTOM_LIGHT => {
+            let base = base(Mode::Light);
+            let palette = match custom_light {
+                Some(custom) => custom.apply(base),
+                None => base,
+            };
+            (Mode::Light, palette)
+        }
+        CUSTOM_DARK => {
+            let base = base(Mode::Dark);
+            let palette = match custom_dark {
+                Some(custom) => custom.apply(base),
+                None => base,
+            };
+            (Mode::Dark, palette)
+        }
+        _ => match find(id) {
+            Some(theme) => (
+                if theme.dark { Mode::Dark } else { Mode::Light },
+                theme.palette.clone(),
+            ),
+            None => (system, base(system)),
+        },
+    }
+}
+
+/// 主题 id 是否有效；自动主题与两个自定义槽总是有效。
+pub fn valid(id: &str) -> bool {
+    matches!(id, AUTO | CUSTOM_LIGHT | CUSTOM_DARK) || find(id).is_some()
 }
 
 struct TerminalColors {
@@ -307,7 +349,7 @@ fn build_palette(colors: &TerminalColors) -> Palette {
 
 #[cfg(test)]
 mod tests {
-    use super::{CUSTOM, all, base, find, resolve, valid_for};
+    use super::{AUTO, CUSTOM_DARK, CUSTOM_LIGHT, all, base, find, mode_of, resolve, valid};
     use ely_gpui_component::theme::{Mode, Palette};
     use std::collections::BTreeSet;
 
@@ -320,38 +362,47 @@ mod tests {
         for theme in all() {
             assert_ne!(theme.palette.bg, theme.palette.fg, "{}", theme.id);
             assert!(theme.palette.syntax.keyword.a > 0.0);
+            assert!(valid(theme.id), "{}", theme.id);
         }
     }
 
     #[test]
-    fn the_defaults_are_ely() {
+    fn the_auto_theme_follows_the_system() {
         assert!(find(super::LIGHT_DEFAULT).is_some_and(|theme| !theme.dark));
         assert!(find(super::DARK_DEFAULT).is_some_and(|theme| theme.dark));
+        assert_eq!(mode_of(AUTO, Mode::Light), Mode::Light);
+        assert_eq!(mode_of(AUTO, Mode::Dark), Mode::Dark);
         assert_eq!(
-            resolve(super::LIGHT_DEFAULT, Mode::Light, None).bg,
-            Palette::light(false).bg
+            resolve(AUTO, Mode::Dark, None, None),
+            (Mode::Dark, Palette::dark(false))
         );
         assert_eq!(
-            resolve(super::DARK_DEFAULT, Mode::Dark, None).bg,
-            Palette::dark(false).bg
-        );
-    }
-
-    #[test]
-    fn a_theme_from_the_wrong_mode_falls_back() {
-        assert!(!valid_for(super::DARK_DEFAULT, false));
-        assert!(valid_for(CUSTOM, false));
-        assert_eq!(
-            resolve(super::DARK_DEFAULT, Mode::Light, None).bg,
-            base(Mode::Light).bg
+            resolve(AUTO, Mode::Light, None, None),
+            (Mode::Light, Palette::light(false))
         );
     }
 
     #[test]
-    fn a_custom_palette_overrides_the_base() {
+    fn a_preset_determines_its_own_mode() {
+        assert_eq!(mode_of(super::DARK_DEFAULT, Mode::Light), Mode::Dark);
+        assert_eq!(mode_of("catppuccin-mocha", Mode::Light), Mode::Dark);
+        assert_eq!(mode_of("catppuccin-latte", Mode::Dark), Mode::Light);
+        assert!(!valid("not-a-theme"));
+        let (mode, palette) = resolve(super::DARK_DEFAULT, Mode::Light, None, None);
+        assert_eq!(mode, Mode::Dark);
+        assert_eq!(palette.bg, base(Mode::Dark).bg);
+    }
+
+    #[test]
+    fn a_custom_palette_overrides_its_base() {
         let mut custom = crate::settings::CustomPalette::from_palette(&Palette::light(false));
         custom.bg = "#123456".to_string();
-        let palette = resolve(CUSTOM, Mode::Light, Some(&custom));
+        let (mode, palette) = resolve(CUSTOM_LIGHT, Mode::Dark, Some(&custom), None);
+        assert_eq!(mode, Mode::Light);
         assert_eq!(palette.bg, super::hex("#123456").expect("颜色可解析"));
+        assert!(valid(CUSTOM_DARK));
+        let (mode, palette) = resolve(CUSTOM_DARK, Mode::Light, None, None);
+        assert_eq!(mode, Mode::Dark);
+        assert_eq!(palette.bg, Palette::dark(false).bg);
     }
 }
