@@ -3,6 +3,8 @@
 
 use std::path::PathBuf;
 
+use ely_gpui_component::theme::Palette;
+use gpui::{Hsla, rgb};
 use serde::{Deserialize, Serialize};
 
 /// The theme the owner chose. `System` follows the window's appearance.
@@ -18,6 +20,104 @@ pub enum ThemeChoice {
     System,
 }
 
+/// 用户自定义主题里保存的主色。
+///
+/// 只保存 ThemeEditor 暴露的 12 个颜色；其余语法色、图表色仍取 Ely 对应模式的
+/// 调色板。颜色用 `#rrggbb` 保存，便于直接阅读和手工编辑。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomPalette {
+    /// 窗口底色。
+    pub bg: String,
+    /// 卡片、输入框的底色。
+    pub surface: String,
+    /// 分隔线。
+    pub border: String,
+    /// 正文颜色。
+    pub fg: String,
+    /// 次级文字。
+    pub fg_muted: String,
+    /// 强调色。
+    pub accent: String,
+    /// 强调色上的文字。
+    pub on_accent: String,
+    /// 焦点环。
+    pub focus: String,
+    /// 链接。
+    pub link: String,
+    /// 成功。
+    pub success: String,
+    /// 警告。
+    pub warning: String,
+    /// 危险。
+    pub danger: String,
+}
+
+impl Default for CustomPalette {
+    fn default() -> Self {
+        Self::from_palette(&Palette::dark(false))
+    }
+}
+
+fn hex_of(color: Hsla) -> String {
+    let rgb = color.to_rgb();
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+    format!(
+        "#{:02x}{:02x}{:02x}",
+        channel(rgb.r),
+        channel(rgb.g),
+        channel(rgb.b)
+    )
+}
+
+fn color_of(hex: &str, fallback: Hsla) -> Hsla {
+    let hex = hex.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return fallback;
+    }
+    let Ok(value) = u32::from_str_radix(hex, 16) else {
+        return fallback;
+    };
+    rgb(value).into()
+}
+
+impl CustomPalette {
+    /// 从当前调色板取出 ThemeEditor 编辑的那 12 个颜色。
+    pub fn from_palette(palette: &Palette) -> Self {
+        Self {
+            bg: hex_of(palette.bg),
+            surface: hex_of(palette.surface),
+            border: hex_of(palette.border),
+            fg: hex_of(palette.fg),
+            fg_muted: hex_of(palette.fg_muted),
+            accent: hex_of(palette.accent),
+            on_accent: hex_of(palette.on_accent),
+            focus: hex_of(palette.focus),
+            link: hex_of(palette.link),
+            success: hex_of(palette.success),
+            warning: hex_of(palette.warning),
+            danger: hex_of(palette.danger),
+        }
+    }
+
+    /// 把保存的颜色覆盖到 `base` 上；无效的十六进制值保留 `base` 的原色。
+    pub fn apply(&self, mut base: Palette) -> Palette {
+        base.bg = color_of(&self.bg, base.bg);
+        base.surface = color_of(&self.surface, base.surface);
+        base.border = color_of(&self.border, base.border);
+        base.fg = color_of(&self.fg, base.fg);
+        base.fg_muted = color_of(&self.fg_muted, base.fg_muted);
+        base.accent = color_of(&self.accent, base.accent);
+        base.on_accent = color_of(&self.on_accent, base.on_accent);
+        base.focus = color_of(&self.focus, base.focus);
+        base.link = color_of(&self.link, base.link);
+        base.success = color_of(&self.success, base.success);
+        base.warning = color_of(&self.warning, base.warning);
+        base.danger = color_of(&self.danger, base.danger);
+        base
+    }
+}
+
 /// Everything kept between runs.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,6 +130,18 @@ pub struct Settings {
     pub sidebar: bool,
     /// The editor text size against Ely's base, between 0.8 and 1.6.
     pub editor_scale: f32,
+    /// 界面字体族；`None` 用 Ely 的 Inter。
+    pub ui_font: Option<String>,
+    /// 代码字体族；`None` 用 Ely 的 JetBrains Mono。
+    pub mono_font: Option<String>,
+    /// 背景图片的绝对路径。
+    pub background_image: Option<String>,
+    /// 背景图片与半透明面板的透明度，0.2–1.0。
+    pub background_opacity: f32,
+    /// 浅色模式的自定义主色。
+    pub custom_light: Option<CustomPalette>,
+    /// 深色模式的自定义主色。
+    pub custom_dark: Option<CustomPalette>,
     /// The last folder opened, as a path.
     pub last_folder: Option<String>,
     /// Recently opened files, newest first, as absolute paths.
@@ -43,6 +155,12 @@ impl Default for Settings {
             glass: true,
             sidebar: true,
             editor_scale: 1.0,
+            ui_font: None,
+            mono_font: None,
+            background_image: None,
+            background_opacity: 0.88,
+            custom_light: None,
+            custom_dark: None,
             last_folder: None,
             recent_files: Vec::new(),
         }
@@ -124,7 +242,16 @@ pub fn save(settings: &Settings) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Settings, ThemeChoice};
+    use super::{CustomPalette, Settings, ThemeChoice};
+    use ely_gpui_component::theme::Palette;
+    use gpui::Hsla;
+
+    fn close(a: Hsla, b: Hsla) -> bool {
+        let (a, b) = (a.to_rgb(), b.to_rgb());
+        (a.r - b.r).abs() < 0.01
+            && (a.g - b.g).abs() < 0.01
+            && (a.b - b.b).abs() < 0.01
+    }
 
     #[test]
     fn defaults_are_a_system_theme_with_glass_and_no_folder() {
@@ -133,6 +260,12 @@ mod tests {
         assert!(settings.glass);
         assert!(settings.sidebar);
         assert!((settings.editor_scale - 1.0).abs() < f32::EPSILON);
+        assert!((settings.background_opacity - 0.88).abs() < f32::EPSILON);
+        assert!(settings.background_image.is_none());
+        assert!(settings.ui_font.is_none());
+        assert!(settings.mono_font.is_none());
+        assert!(settings.custom_light.is_none());
+        assert!(settings.custom_dark.is_none());
         assert!(settings.last_folder.is_none());
         assert!(settings.recent_files.is_empty());
     }
@@ -143,6 +276,7 @@ mod tests {
         assert_eq!(settings.theme, ThemeChoice::System);
         assert!(!settings.glass);
         assert!(settings.sidebar);
+        assert!((settings.background_opacity - 0.88).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -156,5 +290,25 @@ mod tests {
             let back: Settings = serde_json::from_str(&text).expect("JSON reads");
             assert_eq!(back.theme, choice);
         }
+    }
+
+    #[test]
+    fn a_custom_palette_keeps_the_main_colors() {
+        let palette = Palette::dark(false);
+        let saved = CustomPalette::from_palette(&palette);
+        let restored = saved.apply(Palette::light(false));
+        assert!(close(restored.bg, palette.bg));
+        assert!(close(restored.surface, palette.surface));
+        assert!(close(restored.accent, palette.accent));
+        assert!(close(restored.danger, palette.danger));
+    }
+
+    #[test]
+    fn a_broken_color_keeps_the_base() {
+        let mut saved = CustomPalette::default();
+        saved.bg = "not-a-color".into();
+        let base = Palette::dark(false);
+        let restored = saved.apply(base.clone());
+        assert!(close(restored.bg, base.bg));
     }
 }

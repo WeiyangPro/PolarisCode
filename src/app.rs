@@ -15,26 +15,28 @@ use ely_gpui_component::{
         SymbolOutline, find_all,
     },
     forms::{
-        Highlight, InputEvent, TextInput, code_highlights_with, json_highlights, syntax_of,
+        FontPicker, Highlight, InputEvent, Slider, TextInput, code_highlights_with,
+        json_highlights, syntax_of,
     },
     motion,
     navigation::{Command, CommandPalette, EditorTab, EditorTabs, QuickOpen},
     primitives::{Backdrop, FocusScope, Icon, IconName, file_icon},
+    settings::{ThemeDraft, ThemeEditor},
     shell::{ResizeBorder, StatusBar, StatusBarItem, WindowControls, drag_region},
     theme::{
-        ActiveTheme, ControlSize, Elevation, IconSize, Mode, Radius, TextSize, Theme,
+        ActiveTheme, ControlSize, Elevation, IconSize, Mode, Palette, Radius, TextSize, Theme,
     },
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
-    Focusable, FontWeight, KeyBinding, MouseButton, Render, SharedString, Subscription, Window,
-    WindowBackgroundAppearance, actions, div, prelude::*, px,
+    Focusable, FontWeight, KeyBinding, MouseButton, ObjectFit, Render, SharedString, Subscription,
+    Window, WindowBackgroundAppearance, actions, div, img, prelude::*, px,
 };
 
 use crate::{
     files::{self, FileTree},
     search, settings, symbols,
-    settings::{Settings, ThemeChoice},
+    settings::{CustomPalette, Settings, ThemeChoice},
 };
 
 /// The app's identity, shared by the macOS bundle and the Linux desktop entry.
@@ -84,6 +86,7 @@ enum Overlay {
     QuickOpen,
     Commands,
     Settings,
+    Appearance,
     Search,
     Outline,
     Symbols,
@@ -97,12 +100,14 @@ enum OverlayKind {
     QuickOpen,
     Commands,
     Settings,
+    Appearance,
     Search,
     Outline,
     Symbols,
     OpenFolder,
     SaveAs,
     GoToLine,
+    BackgroundImage,
     CloseTab(usize),
 }
 
@@ -139,6 +144,12 @@ impl SearchUi {
             _query_changed: query_changed,
         }
     }
+}
+
+/// 外观与主题浮层里的字体输入框。
+struct AppearanceUi {
+    ui_font: Entity<TextInput>,
+    mono_font: Entity<TextInput>,
 }
 
 /// 文件内查找/替换的状态与输入框。
@@ -181,6 +192,7 @@ enum PromptKind {
     OpenFolder,
     SaveAs { doc: usize, close_after: bool },
     GoToLine,
+    BackgroundImage,
 }
 
 /// One open document and the editor that shows it.
@@ -236,6 +248,7 @@ pub struct ElyCodeApp {
     overlay: Overlay,
     find: Option<FindUi>,
     search: Option<SearchUi>,
+    appearance: Option<AppearanceUi>,
     /// 工作区符号索引，按需建立；保存或切换工作区后失效。
     project_symbols: Option<Vec<symbols::ProjectSymbol>>,
     /// Whether the next render should hand focus back to the active editor.
@@ -262,6 +275,26 @@ impl ElyCodeApp {
                 Theme::set_mode(window.appearance().into(), cx);
             }
         });
+        if let Some(custom) = &settings.custom_light {
+            Theme::set_palette(
+                Mode::Light,
+                Some(custom.apply(Palette::light(false))),
+                cx,
+            );
+        }
+        if let Some(custom) = &settings.custom_dark {
+            Theme::set_palette(
+                Mode::Dark,
+                Some(custom.apply(Palette::dark(false))),
+                cx,
+            );
+        }
+        if let Some(font) = settings.ui_font.clone() {
+            Theme::update(cx, |theme| theme.font_family = font.into());
+        }
+        if let Some(font) = settings.mono_font.clone() {
+            Theme::update(cx, |theme| theme.mono_family = font.into());
+        }
         if settings.theme == ThemeChoice::System {
             Theme::set_mode_now(window.appearance().into(), cx);
         }
@@ -278,6 +311,7 @@ impl ElyCodeApp {
             overlay: Overlay::None,
             find: None,
             search: None,
+            appearance: None,
             project_symbols: None,
             pending_focus: false,
             notice: None,
@@ -980,6 +1014,21 @@ impl ElyCodeApp {
                 self.overlay = Overlay::None;
                 self.jump_to_line(&text, cx);
             }
+            PromptKind::BackgroundImage => {
+                self.overlay = Overlay::None;
+                match files::resolve(self.workspace.as_deref(), &text) {
+                    Ok(path) if path.is_file() => {
+                        self.set_wallpaper_path(Some(path), cx);
+                        self.set_notice("已设置背景图片", false, cx);
+                    }
+                    Ok(path) => self.set_notice(
+                        format!("{} 不是图片文件", path.display()),
+                        true,
+                        cx,
+                    ),
+                    Err(error) => self.set_notice(error, true, cx),
+                }
+            }
         }
         self.pending_focus = true;
         cx.notify();
@@ -1075,9 +1124,24 @@ impl ElyCodeApp {
     // Appearance and commands
     // ---------------------------------------------------------------------
 
+    /// 是否有可用的背景图片。
+    fn has_wallpaper(&self) -> bool {
+        self.settings
+            .background_image
+            .as_deref()
+            .is_some_and(|path| Path::new(path).is_file())
+    }
+
+    /// 窗口是否使用透明/玻璃外观：开启玻璃或有背景图片。
+    fn translucent(&self) -> bool {
+        self.settings.glass || self.has_wallpaper()
+    }
+
     fn background(&self) -> WindowBackgroundAppearance {
         if self.settings.glass {
             WindowBackgroundAppearance::Blurred
+        } else if self.has_wallpaper() {
+            WindowBackgroundAppearance::Transparent
         } else {
             WindowBackgroundAppearance::Opaque
         }
@@ -1088,6 +1152,44 @@ impl ElyCodeApp {
         window.set_background_appearance(self.background());
         self.persist();
         cx.notify();
+    }
+
+    /// 设置或清除背景图片路径。
+    fn set_wallpaper_path(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.settings.background_image = path.map(|path| path.to_string_lossy().to_string());
+        self.persist();
+        cx.notify();
+    }
+
+    /// 设置或清除背景图片，并同步窗口透明模式。
+    fn set_background_image(
+        &mut self,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_wallpaper_path(path, cx);
+        window.set_background_appearance(self.background());
+    }
+
+    /// 背景图片层；没有设置或文件不存在时不画。
+    fn wallpaper(&self) -> Option<AnyElement> {
+        let path = self.settings.background_image.as_ref()?;
+        let path = PathBuf::from(path);
+        if !path.is_file() {
+            return None;
+        }
+        Some(
+            img(path)
+                .id("elycode-wallpaper")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .opacity(self.settings.background_opacity)
+                .into_any_element(),
+        )
     }
 
     fn set_sidebar(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -2062,6 +2164,7 @@ impl ElyCodeApp {
             "view.theme" => self.toggle_theme(cx),
             "view.glass" => self.set_glass(!self.settings.glass, window, cx),
             "view.settings" => self.open_settings(window, cx),
+            "view.appearance" => self.open_appearance(window, cx),
             "app.quit" => cx.quit(),
             other => log::warn!("commands: nothing runs {other}"),
         }
@@ -2073,6 +2176,7 @@ impl ElyCodeApp {
             Overlay::QuickOpen => Some(OverlayKind::QuickOpen),
             Overlay::Commands => Some(OverlayKind::Commands),
             Overlay::Settings => Some(OverlayKind::Settings),
+            Overlay::Appearance => Some(OverlayKind::Appearance),
             Overlay::Search => Some(OverlayKind::Search),
             Overlay::Outline => Some(OverlayKind::Outline),
             Overlay::Symbols => Some(OverlayKind::Symbols),
@@ -2080,6 +2184,7 @@ impl ElyCodeApp {
                 PromptKind::OpenFolder => OverlayKind::OpenFolder,
                 PromptKind::SaveAs { .. } => OverlayKind::SaveAs,
                 PromptKind::GoToLine => OverlayKind::GoToLine,
+                PromptKind::BackgroundImage => OverlayKind::BackgroundImage,
             }),
             Overlay::CloseTab(ix) => Some(OverlayKind::CloseTab(*ix)),
         }
@@ -2125,7 +2230,7 @@ impl ElyCodeApp {
         let text_sm = cx.theme().text_size(TextSize::Sm);
         let text_xs = cx.theme().text_size(TextSize::Xs);
         let traffic_inset = cx.theme().traffic_light_inset();
-        let glass = self.settings.glass;
+        let translucent = self.translucent();
         let mode = cx.theme().mode();
         let workspace = self
             .workspace
@@ -2254,7 +2359,7 @@ impl ElyCodeApp {
             .child(settings)
             .children((!cfg!(target_os = "macos")).then(|| WindowControls::new("window-controls")));
 
-        let background = if glass {
+        let background = if translucent {
             colors.glass
         } else {
             colors.bg
@@ -2301,7 +2406,7 @@ impl ElyCodeApp {
         let wide = cx.theme().sidebar_width(false);
         let narrow = cx.theme().sidebar_width(true);
         let duration = motion::duration(motion::BASE, cx);
-        let background = if self.settings.glass {
+        let background = if self.translucent() {
             colors.glass
         } else {
             colors.bg
@@ -2780,7 +2885,7 @@ impl ElyCodeApp {
         } else {
             "Ctrl+P quick open  ·  Ctrl+Shift+P commands  ·  Ctrl+S save"
         };
-        let background = if self.settings.glass {
+        let background = if self.translucent() {
             colors.bg.opacity(0.72)
         } else {
             colors.bg
@@ -2940,12 +3045,14 @@ impl ElyCodeApp {
             OverlayKind::QuickOpen => self.quick_open_overlay(cx),
             OverlayKind::Commands => self.command_palette_overlay(cx),
             OverlayKind::Settings => self.settings_overlay(cx),
+            OverlayKind::Appearance => self.appearance_overlay(cx),
             OverlayKind::Search => self.search_overlay(cx).unwrap_or_else(|| div().into_any_element()),
             OverlayKind::Outline => self.outline_overlay(cx).unwrap_or_else(|| div().into_any_element()),
             OverlayKind::Symbols => self.symbols_overlay(cx).unwrap_or_else(|| div().into_any_element()),
-            OverlayKind::OpenFolder | OverlayKind::SaveAs | OverlayKind::GoToLine => {
-                self.prompt_overlay(cx)
-            }
+            OverlayKind::OpenFolder
+            | OverlayKind::SaveAs
+            | OverlayKind::GoToLine
+            | OverlayKind::BackgroundImage => self.prompt_overlay(cx),
             OverlayKind::CloseTab(ix) => self.close_tab_overlay(ix, cx),
         };
         Some(
@@ -3102,6 +3209,7 @@ impl ElyCodeApp {
                     } else {
                         SharedString::from("ctrl-,")
                     }),
+                Command::new("view.appearance", "外观与主题…").icon(IconName::Palette),
             ],
         )
         .group(
@@ -3121,6 +3229,384 @@ impl ElyCodeApp {
         .into_any_element()
     }
 
+    /// 打开外观与主题浮层。
+    fn open_appearance(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.appearance.is_none() {
+            let ui_font = cx.new(|cx| {
+                TextInput::new(window, cx)
+                    .placeholder("界面字体")
+                    .label("界面字体")
+            });
+            let mono_font = cx.new(|cx| {
+                TextInput::new(window, cx)
+                    .placeholder("代码字体")
+                    .label("代码字体")
+            });
+            self.appearance = Some(AppearanceUi {
+                ui_font,
+                mono_font,
+            });
+        }
+        self.overlay = Overlay::Appearance;
+        self.pending_focus = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// 把 ThemeEditor 的草稿应用到当前主题，并保存当前模式的主色。
+    fn apply_theme_draft(&mut self, draft: &ThemeDraft, cx: &mut Context<Self>) {
+        let now = ThemeDraft::of(cx.theme());
+        Theme::update(cx, |theme| {
+            theme.density = draft.density;
+            theme.radius_scale = draft.radius_scale;
+            theme.font_scale = draft.font_scale;
+            theme.reduced_motion = draft.reduced_motion;
+        });
+        if draft.high_contrast != now.high_contrast {
+            Theme::set_high_contrast(draft.high_contrast, cx);
+        }
+        if draft.colors != now.colors {
+            Theme::set_palette(cx.theme().mode(), Some(draft.colors.clone()), cx);
+        }
+        let custom = CustomPalette::from_palette(&draft.colors);
+        match cx.theme().mode() {
+            Mode::Light => self.settings.custom_light = Some(custom),
+            Mode::Dark => self.settings.custom_dark = Some(custom),
+        }
+        self.persist();
+        cx.notify();
+    }
+
+    /// 恢复 Ely 自带的主题。
+    fn restore_theme(&mut self, cx: &mut Context<Self>) {
+        self.settings.custom_light = None;
+        self.settings.custom_dark = None;
+        Theme::set_palette(Mode::Light, None, cx);
+        Theme::set_palette(Mode::Dark, None, cx);
+        Theme::update(cx, |theme| {
+            theme.density = Default::default();
+            theme.radius_scale = 1.0;
+            theme.font_scale = 1.0;
+            theme.reduced_motion = false;
+        });
+        Theme::set_high_contrast(false, cx);
+        self.persist();
+        self.set_notice("已恢复 Ely 主题", false, cx);
+    }
+
+    fn set_ui_font(&mut self, family: String, cx: &mut Context<Self>) {
+        self.settings.ui_font = Some(family.clone());
+        Theme::update(cx, |theme| theme.font_family = family.into());
+        self.persist();
+        cx.notify();
+    }
+
+    fn reset_ui_font(&mut self, cx: &mut Context<Self>) {
+        self.settings.ui_font = None;
+        Theme::update(cx, |theme| theme.font_family = "Inter".into());
+        self.persist();
+        cx.notify();
+    }
+
+    fn set_mono_font(&mut self, family: String, cx: &mut Context<Self>) {
+        self.settings.mono_font = Some(family.clone());
+        Theme::update(cx, |theme| theme.mono_family = family.into());
+        self.persist();
+        cx.notify();
+    }
+
+    fn reset_mono_font(&mut self, cx: &mut Context<Self>) {
+        self.settings.mono_font = None;
+        Theme::update(cx, |theme| theme.mono_family = "JetBrains Mono".into());
+        self.persist();
+        cx.notify();
+    }
+
+    fn set_background_opacity(&mut self, value: f32, cx: &mut Context<Self>) {
+        self.settings.background_opacity = value.clamp(0.2, 1.0);
+        self.persist();
+        cx.notify();
+    }
+
+    /// 打开背景图片路径输入框。
+    fn open_background_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let initial = self.settings.background_image.clone().unwrap_or_default();
+        self.open_prompt(
+            PromptKind::BackgroundImage,
+            initial,
+            "图片文件路径（PNG/JPG/WebP）",
+            window,
+            cx,
+        );
+    }
+
+    /// 外观与主题浮层。
+    fn appearance_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(appearance) = &self.appearance else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let text_sm = theme.text_size(TextSize::Sm);
+        let this = cx.entity();
+        let close = {
+            let this = this.clone();
+            IconButton::new("appearance-close", IconName::X)
+                .size(ControlSize::Sm)
+                .tooltip("关闭")
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.dismiss_overlay(cx));
+                })
+        };
+        let draft = ThemeDraft::of(cx.theme());
+        let theme_editor = {
+            let this = this.clone();
+            ThemeEditor::new("appearance-theme", draft, move |draft, _, cx| {
+                let _ = this.update(cx, |this, cx| this.apply_theme_draft(draft, cx));
+            })
+        };
+        let restore = {
+            let this = this.clone();
+            Button::new("appearance-restore", "恢复 Ely 主题")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.restore_theme(cx));
+                })
+        };
+        let ui_selected = self
+            .settings
+            .ui_font
+            .clone()
+            .unwrap_or_else(|| cx.theme().font_family.to_string());
+        let ui_font = {
+            let this = this.clone();
+            FontPicker::new("appearance-ui-font", &appearance.ui_font)
+                .selected(ui_selected)
+                .on_change(move |family, _, cx| {
+                    let family = family.to_string();
+                    let _ = this.update(cx, |this, cx| this.set_ui_font(family, cx));
+                })
+        };
+        let reset_ui = {
+            let this = this.clone();
+            Button::new("appearance-ui-reset", "默认")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.reset_ui_font(cx));
+                })
+        };
+        let mono_selected = self
+            .settings
+            .mono_font
+            .clone()
+            .unwrap_or_else(|| cx.theme().mono_family.to_string());
+        let mono_font = {
+            let this = this.clone();
+            FontPicker::new("appearance-mono-font", &appearance.mono_font)
+                .selected(mono_selected)
+                .on_change(move |family, _, cx| {
+                    let family = family.to_string();
+                    let _ = this.update(cx, |this, cx| this.set_mono_font(family, cx));
+                })
+        };
+        let reset_mono = {
+            let this = this.clone();
+            Button::new("appearance-mono-reset", "默认")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.reset_mono_font(cx));
+                })
+        };
+        let background = self
+            .settings
+            .background_image
+            .clone()
+            .unwrap_or_else(|| "未设置".to_string());
+        let choose_background = {
+            let this = this.clone();
+            Button::new("appearance-background", "选择图片…")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.open_background_prompt(window, cx));
+                })
+        };
+        let clear_background = {
+            let this = this.clone();
+            Button::new("appearance-background-clear", "清除")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.set_background_image(None, window, cx)
+                    });
+                })
+        };
+        let opacity = {
+            let this = this.clone();
+            Slider::new(
+                "appearance-opacity",
+                self.settings.background_opacity as f64,
+            )
+            .label("背景透明度")
+            .range(0.2, 1.0)
+            .step(0.02)
+            .on_change(move |value, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_background_opacity(value as f32, cx)
+                });
+            })
+        };
+        let row = |label: &'static str, control: AnyElement| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(
+                    div()
+                        .text_size(text_sm)
+                        .text_color(colors.fg_muted)
+                        .child(label),
+                )
+                .child(control)
+        };
+        let body = div()
+            .id("appearance-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .pr_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(text_sm)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("主题"),
+                    )
+                    .child(theme_editor)
+                    .child(div().flex().justify_end().child(restore)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(text_sm)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("字体"),
+                    )
+                    .child(row(
+                        "界面字体",
+                        div()
+                            .w(px(300.0))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(ui_font)
+                            .child(reset_ui)
+                            .into_any_element(),
+                    ))
+                    .child(row(
+                        "代码字体",
+                        div()
+                            .w(px(300.0))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(mono_font)
+                            .child(reset_mono)
+                            .into_any_element(),
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(text_sm)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("背景"),
+                    )
+                    .child(row(
+                        "背景图片",
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .max_w(px(280.0))
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(text_xs)
+                                    .text_color(colors.fg_subtle)
+                                    .child(background),
+                            )
+                            .child(choose_background)
+                            .child(clear_background)
+                            .into_any_element(),
+                    ))
+                    .child(row(
+                        "透明度",
+                        div().w(px(260.0)).child(opacity).into_any_element(),
+                    )),
+            );
+        let card = div()
+            .w(px(720.0))
+            .h(px(560.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_size(text_sm)
+            .text_color(colors.fg)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Lg))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("外观与主题"),
+                    )
+                    .child(close),
+            )
+            .child(body);
+        let dismiss = cx.entity();
+        Backdrop::new("appearance-scrim")
+            .on_dismiss(move |_window, cx| {
+                let _ = dismiss.update(cx, |this, cx| this.dismiss_overlay(cx));
+            })
+            .child(card)
+            .into_any_element()
+    }
+
     fn settings_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
@@ -3134,9 +3620,18 @@ impl ElyCodeApp {
             let this = this.clone();
             IconButton::new("settings-close", IconName::X)
                 .size(ControlSize::Sm)
-                .tooltip("Close")
+                .tooltip("关闭")
                 .on_click(move |_, _, cx| {
                     let _ = this.update(cx, |this, cx| this.dismiss_overlay(cx));
+                })
+        };
+        let appearance = {
+            let this = this.clone();
+            Button::new("settings-appearance", "外观与主题…")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.open_appearance(window, cx));
                 })
         };
         let choice = |id: &'static str,
@@ -3161,28 +3656,28 @@ impl ElyCodeApp {
             .gap_1()
             .child(choice(
                 "theme-light",
-                "Light",
+                "浅色",
                 ThemeChoice::Light,
                 self.settings.theme == ThemeChoice::Light,
                 this.clone(),
             ))
             .child(choice(
                 "theme-dark",
-                "Dark",
+                "深色",
                 ThemeChoice::Dark,
                 self.settings.theme == ThemeChoice::Dark,
                 this.clone(),
             ))
             .child(choice(
                 "theme-system",
-                "System",
+                "跟随系统",
                 ThemeChoice::System,
                 self.settings.theme == ThemeChoice::System,
                 this.clone(),
             ));
         let glass_on = {
             let this = this.clone();
-            Button::new("glass-on", "On")
+            Button::new("glass-on", "开")
                 .size(ControlSize::Sm)
                 .variant(if self.settings.glass {
                     ButtonVariant::Subtle
@@ -3195,7 +3690,7 @@ impl ElyCodeApp {
         };
         let glass_off = {
             let this = this.clone();
-            Button::new("glass-off", "Off")
+            Button::new("glass-off", "关")
                 .size(ControlSize::Sm)
                 .variant(if self.settings.glass {
                     ButtonVariant::Ghost
@@ -3208,7 +3703,7 @@ impl ElyCodeApp {
         };
         let sidebar_on = {
             let this = this.clone();
-            Button::new("sidebar-on", "On")
+            Button::new("sidebar-on", "开")
                 .size(ControlSize::Sm)
                 .variant(if self.settings.sidebar {
                     ButtonVariant::Subtle
@@ -3221,7 +3716,7 @@ impl ElyCodeApp {
         };
         let sidebar_off = {
             let this = this.clone();
-            Button::new("sidebar-off", "Off")
+            Button::new("sidebar-off", "关")
                 .size(ControlSize::Sm)
                 .variant(if self.settings.sidebar {
                     ButtonVariant::Ghost
@@ -3289,12 +3784,12 @@ impl ElyCodeApp {
                         div()
                             .text_size(theme.text_size(TextSize::Lg))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Settings"),
+                            .child("设置"),
                     )
                     .child(close),
             )
             .child(row(
-                "Theme",
+                "主题",
                 div()
                     .flex()
                     .gap_1()
@@ -3302,7 +3797,7 @@ impl ElyCodeApp {
                     .into_any_element(),
             ))
             .child(row(
-                "Glass",
+                "毛玻璃",
                 div()
                     .flex()
                     .gap_1()
@@ -3311,7 +3806,7 @@ impl ElyCodeApp {
                     .into_any_element(),
             ))
             .child(row(
-                "Sidebar",
+                "侧栏",
                 div()
                     .flex()
                     .gap_1()
@@ -3320,7 +3815,7 @@ impl ElyCodeApp {
                     .into_any_element(),
             ))
             .child(row(
-                "Editor scale",
+                "编辑器字号",
                 div()
                     .flex()
                     .items_center()
@@ -3336,6 +3831,7 @@ impl ElyCodeApp {
                     .child(scale_up)
                     .into_any_element(),
             ))
+            .child(div().flex().justify_end().child(appearance))
             .child(
                 div()
                     .flex()
@@ -3348,7 +3844,7 @@ impl ElyCodeApp {
                         div()
                             .text_size(text_xs)
                             .text_color(colors.fg_subtle)
-                            .child("Settings file"),
+                            .child("设置文件"),
                     )
                     .child(
                         div()
@@ -3389,6 +3885,10 @@ impl ElyCodeApp {
             PromptKind::GoToLine => (
                 "跳转到行",
                 "输入行号，或“行:列”，例如 42 或 42:8。",
+            ),
+            PromptKind::BackgroundImage => (
+                "背景图片",
+                "输入图片文件路径，支持 PNG、JPG、WebP 等常见格式。",
             ),
         };
         let this = cx.entity();
@@ -3548,7 +4048,7 @@ impl Render for ElyCodeApp {
         let colors = cx.theme().colors.clone();
         let font = cx.theme().font_family.clone();
         let base = cx.theme().text_size(TextSize::Base);
-        let glass = self.settings.glass;
+        let translucent = self.translucent();
         let title = match self.active.and_then(|ix| self.docs.get(ix)) {
             Some(doc) if doc.dirty => format!("• {} — {TITLE}", doc.title),
             Some(doc) => format!("{} — {TITLE}", doc.title),
@@ -3567,7 +4067,7 @@ impl Render for ElyCodeApp {
         }
 
         let mut frame = ResizeBorder::new();
-        if glass {
+        if translucent {
             frame = frame.glass();
         }
         let content = div()
@@ -3586,6 +4086,7 @@ impl Render for ElyCodeApp {
             .child(self.status_bar(cx));
         let frame = frame.child(content);
         let overlays = self.overlay_element(cx);
+        let wallpaper = self.wallpaper();
 
         div()
             .id("elycode-root")
@@ -3681,6 +4182,7 @@ impl Render for ElyCodeApp {
                         div()
                             .relative()
                             .size_full()
+                            .children(wallpaper)
                             .child(frame)
                             .children(overlays),
                     ),

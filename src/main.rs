@@ -86,8 +86,14 @@ fn main() {
         ThemeChoice::Dark => Some(Mode::Dark),
         ThemeChoice::System => None,
     };
+    let has_wallpaper = settings
+        .background_image
+        .as_deref()
+        .is_some_and(|path| std::path::Path::new(path).is_file());
     let background = if settings.glass {
         WindowBackgroundAppearance::Blurred
+    } else if has_wallpaper {
+        WindowBackgroundAppearance::Transparent
     } else {
         WindowBackgroundAppearance::Opaque
     };
