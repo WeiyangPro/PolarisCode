@@ -7,6 +7,7 @@ mod lsp;
 mod search;
 mod settings;
 mod symbols;
+mod theme_presets;
 
 use std::path::PathBuf;
 
