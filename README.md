@@ -2,7 +2,7 @@
 
 ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个窗口、一棵文件树、一排标签页、一块代码编辑区，没有欢迎向导之外的打扰。它用 **Rust + GPUI** 写成，界面与交互来自 **Ely-GPUI-Components**，窗口质感沿用了 ELYTerminal 的毛玻璃方向，编辑器的光标、折叠、缩进和语法着色沿用 Ely 自家的 `CodeEditor`。
 
-> **状态**：**已在 Windows 10 Pro 19045 x64 上完成真实构建与冒烟测试**。验证环境：Rust 1.100.0（`x86_64-pc-windows-msvc`）、Visual Studio 2022 Build Tools 17.14.45（MSVC 14.44 / Windows SDK 10.0.26100.0）。`cargo build` 通过，`cargo test` 13 项全部通过；启动冒烟测试成功创建 GPUI 窗口并完成 Direct3D 11.1 设备初始化。`Cargo.lock` 已提交，固定本次解析结果。
+> **状态**：**已在 Windows 10 Pro 19045 x64 上完成真实构建、单元测试与启动冒烟测试**。验证环境：Rust 1.100.0（`x86_64-pc-windows-msvc`）、Visual Studio 2022 Build Tools 17.14.45（MSVC 14.44 / Windows SDK 10.0.26100.0）。`cargo build` 通过，`cargo test` 31 项全部通过；启动冒烟测试成功创建 GPUI 窗口并完成 Direct3D 11.1 设备初始化。LSP 客户端已实现，但本机未安装 `rust-analyzer` 组件，真实语言服务器的端到端交互尚未实测。`Cargo.lock` 已提交。
 
 **已验证环境**
 
@@ -15,8 +15,9 @@ ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个窗口�
 | Windows SDK | 10.0.26100.0 |
 | GPUI | `gpui-pre = 0.3.12` |
 | Ely 组件库 | rev `3a7f960b457b6c0d155264a97923f1e85062ad03` |
-| 测试 | `cargo test`：13 passed |
+| 测试 | `cargo test`：31 passed |
 | 冒烟测试 | 窗口启动、NVIDIA GTX 1060 / Direct3D 11.1 初始化成功 |
+| LSP | 客户端已实现；`rust-analyzer` 组件尚未安装，未做端到端验证 |
 
 ## 设计来源
 
@@ -26,22 +27,26 @@ ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个窗口�
 
 ## 它是什么
 
-- **像 VSCode 一样直接**：打开文件夹、点文件、写代码、`Ctrl/Cmd+S` 保存、标签页切换与关闭。
+- **像 VSCode 一样直接**：打开文件夹、点文件、写代码、`Ctrl/Cmd+S` 保存、标签页切换与关闭；查找替换、跳转行、工作区搜索、符号大纲和快速导航都在。
 - **像 ELYTerminal 一样安静**：自定义标题栏、可折叠侧栏、细边框、深色/浅色 Ely 主题、半透明面板与窗口模糊。
-- **编辑体验来自 Ely**：行号、括号配对与彩虹括号、缩进参考线、折叠、粘性滚动、小地图、多光标（Ely `CodeEditor` 自带）。
-- **不是 IDE**：没有 LSP、调试器、Git 面板和插件系统；目标是把“打开、读、改、存”做得顺手。
+- **编辑体验来自 Ely**：行号、括号配对与彩虹括号、缩进参考线、折叠、粘性滚动、小地图、多光标（Ely `CodeEditor` 自带），外加一层换行/远距离移动时的光标拖尾。
+- **带一个最小 LSP 客户端**：Rust 文件可接 `rust-analyzer`，显示诊断、补全、悬停文档并支持转到定义；不可用时退回本地单词补全和启发式符号索引。
+- **不是完整 IDE**：没有调试器、Git 面板、插件系统和多语言语言服务器管理；目标是把“打开、读、改、存、找”做得顺手。
 
 ## 功能
 
 | 区域 | 功能 |
 | --- | --- |
 | 文件树 | 打开 / 重开文件夹、展开折叠、目录优先排序、文件类型图标、刷新、忽略 `.git` / `target` / `node_modules` 等 |
-| 编辑器 | 行号、语法着色（Rust、JS/TS、Python、Go、C/C++、JSON、Shell、SQL 等；Markdown / 纯文本不着色）、括号彩虹、折叠、粘性滚动、小地图、多光标 |
-| 标签页 | 选择、关闭、未保存圆点、关闭前确认、空标签区双击新建 |
+| 编辑器 | 行号、语法着色（Rust、JS/TS、Python、Go、C/C++、JSON、Shell、SQL 等；Markdown / 纯文本不着色）、括号彩虹、折叠、粘性滚动、小地图、多光标、光标拖尾 |
+| 标签页 | 选择、关闭、拖拽重排、固定、预览（下一次预览替换，编辑或双击转正）、未保存圆点、关闭前确认、空标签区双击新建 |
 | 文件 | 打开、保存、另存为（相对路径按工作区解析，自动创建父目录）、未命名文档 |
-| 导航 | `Ctrl/Cmd+P` 快速打开文件，`Ctrl/Cmd+Shift+P` 命令面板，启动参数直接打开文件或文件夹 |
-| 外观 | Light / Dark / System 主题、窗口毛玻璃开关、侧栏开关、编辑器字号缩放；主题与设置持久化 |
-| 状态栏 | 工作区、文件数、语言、行列号、UTF-8、LF、未保存标记、操作提示 |
+| 查找 | 文件内查找 / 替换（大小写、整词、正则、全部替换）、跳转行 |
+| 搜索 | 工作区内容搜索（防抖 + 后台扫描 + 结果上限）、当前文件符号大纲、工作区符号面板 |
+| 导航 | 快速打开文件、命令面板、F12 启发式转到定义、启动参数直接打开文件或文件夹 |
+| LSP | `rust-analyzer`：诊断、补全、悬停文档、转到定义；语言服务器不可用时自动退回本地补全/符号索引 |
+| 外观 | Light / Dark / System、自定义主色、界面/代码字体、背景图片、背景透明度、毛玻璃、侧栏、编辑器字号 |
+| 状态栏 | 工作区、文件数、语言、行列号、UTF-8、LF、未保存标记、诊断数量、LSP 状态、操作提示 |
 
 ## 依赖与版本
 
@@ -106,6 +111,17 @@ cargo build
 
 第一次构建会从 GitHub 拉取 Ely 组件库，并编译 GPUI 与 Ely 的多个垂直 crate，耗时和体积都不小（`target/` 可能达到数 GB）。后续增量构建会快很多。
 
+#### 可选：启用 Rust LSP
+
+诊断、补全、悬停文档和 LSP 定义需要 `rust-analyzer`：
+
+```powershell
+rustup component add rust-analyzer
+rust-analyzer --version
+```
+
+安装后重新启动 ElyCode；打开 Rust 文件时状态栏会显示 `LSP 启动中`，握手完成后显示 `LSP 就绪`。也可以在设置里关闭语言服务器，或在命令面板执行“重启语言服务器”。未安装时编辑器会退回本地单词补全和启发式符号索引，不影响正常编辑。
+
 ### 4. 运行
 
 ```bash
@@ -136,7 +152,7 @@ set RUST_LOG=elycode=debug,ely_gpui_component=info
 ### 5. 测试与检查
 
 ```bash
-cargo test          # 纯逻辑单元测试：路径、文件读取、文件索引、语言识别、设置序列化
+cargo test          # 纯逻辑测试：路径、文件读取、搜索、符号、LSP 位置换算、设置序列化（当前 31 项）
 cargo fmt --check   # 格式
 cargo clippy --all-targets
 ```
@@ -155,6 +171,16 @@ cargo clippy --all-targets
 | `Ctrl/Cmd+O` | 打开文件夹（输入路径） |
 | `Ctrl/Cmd+P` | 快速打开文件 |
 | `Ctrl/Cmd+Shift+P` | 命令面板 |
+| `Ctrl/Cmd+F` | 文件内查找 |
+| `Ctrl/Cmd+H`（macOS 为 `Cmd+Alt+F`） | 文件内替换 |
+| `Ctrl/Cmd+G` | 跳转到行 |
+| `F3` / `Shift+F3` | 下一个 / 上一个匹配 |
+| `Ctrl/Cmd+Shift+F` | 工作区内容搜索 |
+| `Ctrl/Cmd+Shift+O` | 当前文件符号大纲 |
+| `Ctrl/Cmd+T` | 工作区符号 |
+| `F12` | 转到定义（优先 LSP，失败时用符号索引） |
+| `Ctrl+Space` | 补全（本地单词 + LSP） |
+| `Ctrl/Cmd+Shift+H` | 悬停文档 |
 | `Ctrl/Cmd+W` | 关闭当前标签页 |
 | `Ctrl/Cmd+B` | 折叠 / 展开侧栏 |
 | `Ctrl/Cmd+,` | 设置 |
@@ -173,7 +199,7 @@ cargo clippy --all-targets
 - macOS：`~/Library/Application Support/ElyCode/settings.json`
 - Linux：`$XDG_CONFIG_HOME/ElyCode/settings.json`（或 `~/.config/ElyCode/settings.json`）
 
-字段：
+字段（新字段在旧设置文件里缺省时会自动取默认值）：
 
 ```json
 {
@@ -181,12 +207,21 @@ cargo clippy --all-targets
   "glass": true,
   "sidebar": true,
   "editor_scale": 1.0,
+  "ui_font": null,
+  "mono_font": null,
+  "background_image": null,
+  "background_opacity": 0.88,
+  "custom_light": null,
+  "custom_dark": null,
+  "lsp_enabled": true,
+  "lsp_command": "rust-analyzer",
+  "cursor_trail": true,
   "last_folder": "C:\\Projects\\SomeProject",
   "recent_files": ["C:\\Projects\\SomeProject\\src\\main.rs"]
 }
 ```
 
-删除该文件即可回到默认设置（系统主题、玻璃开、侧栏开、100% 字号）。
+删除该文件即可回到默认设置（系统主题、玻璃开、侧栏开、100% 字号、LSP 开、光标拖尾开）。
 
 ## 源码结构
 
@@ -195,7 +230,10 @@ src/
   main.rs      应用入口：日志、参数、设置、窗口选项、GPUI 启动
   app.rs       窗口状态与视图：文件树、标签页、编辑器、状态栏、浮层、命令
   files.rs     纯 std 的文件层：目录读取、文件索引、UTF-8 / 二进制 / 大文件检查、路径解析
-  settings.rs  设置模型与跨平台配置路径
+  settings.rs  设置模型、自定义主色与跨平台配置路径
+  search.rs    工作区文件内容搜索
+  symbols.rs   启发式符号提取与工作区符号索引
+  lsp.rs       最小 LSP 客户端：stdio JSON-RPC、文档同步与 UTF-16 位置换算
 ```
 
 设计上的几个取舍：
@@ -208,7 +246,13 @@ src/
 ## 已知限制
 
 - 目前只支持 **UTF-8** 文本；二进制、超过 8 MB 的文件会被拒绝打开。
-- 没有 LSP / 自动补全 / 跳转定义 / 全局搜索 / Git / 终端；也**没有文件内查找替换**和自动保存。
+- LSP 目前只接 Rust 的 `rust-analyzer`；本机尚未安装该组件。安装后可在设置里开关，或在命令面板执行“重启语言服务器”。其他语言仍使用本地补全和启发式符号索引。
+- 没有调试器、Git 面板、插件系统和多语言 LSP 管理。
+- 文件内替换按字面文本写入，不展开正则捕获组；工作区搜索默认不区分大小写，结果最多 500 条 / 4000 个文件。
+- 符号大纲、工作区符号和启发式转到定义是行级正则提取，不理解作用域、重载或类型；F12 在 LSP 不可用时会退回它。
+- 光标拖尾是叠加在原生光标上的一层光晕动画，位置按等宽字符估算；含 Tab 或宽字符的行可能有少量横向偏差。原生光标本身的移动仍由 Ely `CodeEditor` 绘制。
+- 背景图片目前主要透过标题栏、侧栏与欢迎页的毛玻璃显示；编辑区和状态栏保持不透明以保证可读性。
+- 自定义主题保存 ThemeEditor 的 12 个主色；语法色、图表色仍使用 Ely 对应模式的调色板。
 - 换行符统一按 LF 展示，保存时不主动转换；不会监听磁盘上的外部修改。
 - 未命名文档“另存为”一个新的扩展名后，状态栏语言会更新，但语法着色要等重新打开文件才按新语言生效。
 - 重启只恢复上次打开的文件夹，不恢复打开的标签页和光标位置。
@@ -217,6 +261,12 @@ src/
 - 关闭窗口不会逐页询问未保存内容；关闭**标签页**时会询问。
 - 毛玻璃效果取决于平台：Windows 使用 GPUI 的 `Blurred`（Win10 为 Acrylic，拖动时可能略有延迟；Win11 正常），Linux 需要合成器支持，macOS 的系统模糊由 GPUI 提供。
 - Ely 组件库是活跃开发中的早期项目；本仓库固定了 git rev，升级时需要一起处理 API 变化。
+
+## 中文与提交规范
+
+- 代码注释、日志、调试信息、用户可见文案和 git 提交信息使用简体中文；Rust 标识符、crate 名、协议名和专有名词保留原文。
+- 默认界面语言为简体中文，Ely 内置组件通过 `zh-CN` 内置文案显示。
+- 提交格式、范围、正文结构和提交前检查见 [CONTRIBUTING.md](CONTRIBUTING.md)；仓库根目录的 `.gitmessage` 是提交模板。
 
 ## 许可
 

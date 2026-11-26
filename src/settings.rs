@@ -1,5 +1,5 @@
-//! What ElyCode keeps between runs: its theme, its glass, its last folder and
-//! the files it opened most recently.
+//! ElyCode 在多次运行之间保留的内容：主题、玻璃效果、上次打开的文件夹
+//! 以及最近打开的文件。
 
 use std::path::PathBuf;
 
@@ -7,15 +7,15 @@ use ely_gpui_component::theme::Palette;
 use gpui::{Hsla, rgb};
 use serde::{Deserialize, Serialize};
 
-/// The theme the owner chose. `System` follows the window's appearance.
+/// 用户选择的主题。`System` 跟随窗口的外观。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeChoice {
-    /// Dark text on light grounds.
+    /// 浅色背景上的深色文字。
     Light,
-    /// Light text on dark grounds.
+    /// 深色背景上的浅色文字。
     Dark,
-    /// Whatever the window's system appearance says.
+    /// 跟随窗口的系统外观。
     #[default]
     System,
 }
@@ -118,17 +118,17 @@ impl CustomPalette {
     }
 }
 
-/// Everything kept between runs.
+/// 在多次运行之间保留的所有内容。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// The theme chosen in Settings.
+    /// 在设置中选择的主题。
     pub theme: ThemeChoice,
-    /// Whether the window and its furniture show the desktop through them.
+    /// 窗口及其部件是否透出桌面。
     pub glass: bool,
-    /// Whether the explorer column is open.
+    /// 资源管理器栏是否打开。
     pub sidebar: bool,
-    /// The editor text size against Ely's base, between 0.8 and 1.6.
+    /// 相对于 Ely 基准的编辑器文字大小，介于 0.8 和 1.6 之间。
     pub editor_scale: f32,
     /// 界面字体族；`None` 用 Ely 的 Inter。
     pub ui_font: Option<String>,
@@ -146,9 +146,11 @@ pub struct Settings {
     pub lsp_enabled: bool,
     /// LSP 服务器命令；空时使用 rust-analyzer。
     pub lsp_command: String,
-    /// The last folder opened, as a path.
+    /// 是否在光标换行/远距离移动时绘制拖尾。
+    pub cursor_trail: bool,
+    /// 上次打开的文件夹，为路径形式。
     pub last_folder: Option<String>,
-    /// Recently opened files, newest first, as absolute paths.
+    /// 最近打开的文件，最新的在前，为绝对路径。
     pub recent_files: Vec<String>,
 }
 
@@ -167,17 +169,18 @@ impl Default for Settings {
             custom_dark: None,
             lsp_enabled: true,
             lsp_command: "rust-analyzer".to_string(),
+            cursor_trail: true,
             last_folder: None,
             recent_files: Vec::new(),
         }
     }
 }
 
-/// Where the settings file lives, if the platform names a config folder.
+/// 设置文件所在的位置（前提是平台指定了配置文件夹）。
 ///
-/// Windows keeps it under `%APPDATA%`, macOS under
-/// `~/Library/Application Support`, and other systems under
-/// `$XDG_CONFIG_HOME` or `~/.config`.
+/// Windows 将它保存在 `%APPDATA%` 下，macOS 保存在
+/// `~/Library/Application Support` 下，其他系统则保存在
+/// `$XDG_CONFIG_HOME` 或 `~/.config` 下。
 pub fn config_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -194,8 +197,8 @@ pub fn config_path() -> Option<PathBuf> {
     Some(base.join("ElyCode").join("settings.json"))
 }
 
-/// Reads the settings, or Ely's defaults when the file is missing or does not
-/// read. A settings file that does not parse is left on disk untouched.
+/// 读取设置；文件缺失或无法读取时使用 Ely 的默认值。无法解析的设置
+/// 文件会原样保留在磁盘上。
 pub fn load() -> Settings {
     let Some(path) = config_path() else {
         return Settings::default();
@@ -206,43 +209,40 @@ pub fn load() -> Settings {
             return Settings::default();
         }
         Err(error) => {
-            log::error!("settings: {} does not read: {error}", path.display());
+            log::error!("设置：{} 无法读取：{error}", path.display());
             return Settings::default();
         }
     };
     match serde_json::from_str(&text) {
         Ok(settings) => settings,
         Err(error) => {
-            log::error!(
-                "settings: {} is not the JSON this editor writes: {error}",
-                path.display()
-            );
+            log::error!("设置：{} 不是 ElyCode 写出的 JSON：{error}", path.display());
             Settings::default()
         }
     }
 }
 
-/// Writes the settings, creating their folder when it is missing.
+/// 写入设置，文件夹缺失时予以创建。
 pub fn save(settings: &Settings) {
     let Some(path) = config_path() else {
-        log::warn!("settings: this platform names no config folder");
+        log::warn!("设置：此平台没有配置目录");
         return;
     };
     if let Some(dir) = path.parent() {
         if let Err(error) = std::fs::create_dir_all(dir) {
-            log::error!("settings: {} does not make: {error}", dir.display());
+            log::error!("设置：无法创建 {}：{error}", dir.display());
             return;
         }
     }
     let text = match serde_json::to_string_pretty(settings) {
         Ok(text) => text,
         Err(error) => {
-            log::error!("settings: the settings do not write: {error}");
+            log::error!("设置：无法序列化：{error}");
             return;
         }
     };
     if let Err(error) = std::fs::write(&path, text) {
-        log::error!("settings: {} does not write: {error}", path.display());
+        log::error!("设置：{} 无法写入：{error}", path.display());
     }
 }
 
@@ -254,9 +254,7 @@ mod tests {
 
     fn close(a: Hsla, b: Hsla) -> bool {
         let (a, b) = (a.to_rgb(), b.to_rgb());
-        (a.r - b.r).abs() < 0.01
-            && (a.g - b.g).abs() < 0.01
-            && (a.b - b.b).abs() < 0.01
+        (a.r - b.r).abs() < 0.01 && (a.g - b.g).abs() < 0.01 && (a.b - b.b).abs() < 0.01
     }
 
     #[test]
@@ -274,6 +272,7 @@ mod tests {
         assert!(settings.custom_dark.is_none());
         assert!(settings.lsp_enabled);
         assert_eq!(settings.lsp_command, "rust-analyzer");
+        assert!(settings.cursor_trail);
         assert!(settings.last_folder.is_none());
         assert!(settings.recent_files.is_empty());
     }

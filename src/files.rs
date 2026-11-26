@@ -1,51 +1,51 @@
-//! Reading folders and files for the explorer, the quick-open index and the
-//! editor. Everything here is plain `std`, so it is tested without GPUI.
+//! 供资源管理器、快速打开索引与编辑器读取文件夹和文件。
+//! 这里的一切都是纯 `std`，因此无需 GPUI 即可测试。
 
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
 };
 
-/// The largest file the editor opens, in bytes.
+/// 编辑器能打开的最大文件大小，单位为字节。
 pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
-/// The most paths the quick-open index holds.
+/// 快速打开索引最多保存的路径数量。
 const MAX_INDEX: usize = 20_000;
 
-/// The most entries one folder lists.
+/// 单个文件夹最多列出的条目数量。
 const MAX_DIR_ENTRIES: usize = 1_000;
 
-/// The deepest the explorer walks when expanding folders.
+/// 资源管理器展开文件夹时遍历的最大深度。
 const MAX_DEPTH: usize = 40;
 
-/// A folder entry read from disk.
+/// 从磁盘读取的文件夹条目。
 #[derive(Clone, Debug)]
 pub struct FsEntry {
-    /// Where it lives.
+    /// 它所在的位置。
     pub path: PathBuf,
-    /// Its name alone.
+    /// 仅有它的名称。
     pub name: String,
-    /// Whether it is a folder. Symlinks count as files, so the walk cannot loop.
+    /// 是否为文件夹。符号链接算作文件，因此遍历不会形成循环。
     pub is_dir: bool,
 }
 
-/// A row the explorer draws: a folder or file, its depth, and whether its
-/// folder is open.
+/// 资源管理器绘制的一行：文件夹或文件、它的深度，以及
+/// 其所属文件夹是否展开。
 #[derive(Clone, Debug)]
 pub struct TreeRow {
-    /// Where it lives.
+    /// 它所在的位置。
     pub path: PathBuf,
-    /// Its name alone.
+    /// 仅有它的名称。
     pub name: String,
-    /// Whether it is a folder.
+    /// 是否为文件夹。
     pub is_dir: bool,
-    /// How deep it sits under the workspace root.
+    /// 它在工作区根目录下的深度。
     pub depth: usize,
-    /// Whether its folder is open.
+    /// 其所属文件夹是否展开。
     pub expanded: bool,
 }
 
-/// The explorer's folders: which are open, and what each holds.
+/// 资源管理器的文件夹：哪些已展开，以及每个文件夹里有什么。
 #[derive(Debug)]
 pub struct FileTree {
     root: PathBuf,
@@ -54,7 +54,7 @@ pub struct FileTree {
 }
 
 impl FileTree {
-    /// A tree over `root`, every folder closed.
+    /// 以 `root` 为根的树，所有文件夹都已收起。
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
@@ -63,8 +63,8 @@ impl FileTree {
         }
     }
 
-    /// Opens a folder that was closed, or closes one that was open. Files and
-    /// paths outside the root do nothing.
+    /// 展开原本收起的文件夹，或收起原本展开的文件夹。文件和
+    /// 根目录之外的路径不受影响。
     pub fn toggle(&mut self, path: &Path) {
         if !path.starts_with(&self.root) {
             return;
@@ -74,16 +74,16 @@ impl FileTree {
         }
     }
 
-    /// Reads every folder again the next time rows are asked for, keeping the
-    /// folders that still exist open.
+    /// 下次请求行时重新读取所有文件夹，并保持仍然存在的
+    /// 文件夹为展开状态。
     pub fn refresh(&mut self) {
         self.cache.clear();
         self.expanded
             .retain(|path| path.is_dir() && path.starts_with(&self.root));
     }
 
-    /// Every visible row, the root's children first, then those of each open
-    /// folder, depth first.
+    /// 所有可见的行，先根目录的子项，然后各展开文件夹的子项，
+    /// 深度优先。
     pub fn rows(&mut self) -> Vec<TreeRow> {
         let root = self.root.clone();
         let mut rows = Vec::new();
@@ -93,7 +93,7 @@ impl FileTree {
 
     fn walk(&mut self, dir: &Path, depth: usize, rows: &mut Vec<TreeRow>) {
         if depth > MAX_DEPTH {
-            log::warn!("explorer: {} is deeper than {MAX_DEPTH}", dir.display());
+            log::warn!("文件树：{} 超过 {MAX_DEPTH} 层", dir.display());
             return;
         }
         for entry in self.children(dir) {
@@ -116,7 +116,7 @@ impl FileTree {
             let entries = match read_entries(dir) {
                 Ok(entries) => entries,
                 Err(error) => {
-                    log::warn!("explorer: {} does not read: {error}", dir.display());
+                    log::warn!("文件树：{} 无法读取：{error}", dir.display());
                     Vec::new()
                 }
             };
@@ -132,7 +132,7 @@ fn read_entries(dir: &Path) -> std::io::Result<Vec<FsEntry>> {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                log::warn!("explorer: an entry of {} does not read: {error}", dir.display());
+                log::warn!("文件树：{} 的某个条目无法读取：{error}", dir.display());
                 continue;
             }
         };
@@ -142,17 +142,17 @@ fn read_entries(dir: &Path) -> std::io::Result<Vec<FsEntry>> {
         }
         let path = entry.path();
         let is_dir = match std::fs::symlink_metadata(&path) {
-            // A symlink counts as a file, so a link back up cannot loop.
+            // 符号链接算作文件，因此指回上层的链接不会造成循环。
             Ok(meta) => meta.is_dir(),
             Err(error) => {
-                log::warn!("explorer: {} does not read: {error}", path.display());
+                log::warn!("文件树：{} 无法读取：{error}", path.display());
                 continue;
             }
         };
         entries.push(FsEntry { path, name, is_dir });
         if entries.len() >= MAX_DIR_ENTRIES {
             log::warn!(
-                "explorer: {} holds more than {MAX_DIR_ENTRIES} entries; the rest stay hidden",
+                "文件树：{} 的条目超过 {MAX_DIR_ENTRIES} 个，其余不显示",
                 dir.display()
             );
             break;
@@ -167,22 +167,16 @@ fn read_entries(dir: &Path) -> std::io::Result<Vec<FsEntry>> {
     Ok(entries)
 }
 
-/// Folders and files the editor keeps out of its way.
+/// 编辑器会忽略的文件夹和文件。
 fn ignored(name: &str) -> bool {
     matches!(
         name,
-        ".git"
-            | "node_modules"
-            | "target"
-            | ".venv"
-            | "__pycache__"
-            | ".DS_Store"
-            | "Thumbs.db"
+        ".git" | "node_modules" | "target" | ".venv" | "__pycache__" | ".DS_Store" | "Thumbs.db"
     )
 }
 
-/// Every text path under `root`, relative and with `/` separators, sorted.
-/// Stops at [`MAX_INDEX`] paths. The walk does not follow symlinks.
+/// `root` 下所有文本文件的路径，使用相对路径和 `/` 分隔符，并已排序。
+/// 达到 [`MAX_INDEX`] 条路径时停止。遍历不会跟随符号链接。
 pub fn scan_files(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
@@ -191,7 +185,7 @@ pub fn scan_files(root: &Path) -> Vec<String> {
         let reader = match std::fs::read_dir(&dir) {
             Ok(reader) => reader,
             Err(error) => {
-                log::warn!("quick open: {} does not read: {error}", dir.display());
+                log::warn!("快速打开：{} 无法读取：{error}", dir.display());
                 continue;
             }
         };
@@ -204,7 +198,7 @@ pub fn scan_files(root: &Path) -> Vec<String> {
             let file_type = match entry.file_type() {
                 Ok(file_type) => file_type,
                 Err(error) => {
-                    log::warn!("quick open: {} does not read: {error}", path.display());
+                    log::warn!("快速打开：{} 无法读取：{error}", path.display());
                     continue;
                 }
             };
@@ -223,14 +217,14 @@ pub fn scan_files(root: &Path) -> Vec<String> {
         }
     }
     if capped {
-        log::warn!("quick open: more than {MAX_INDEX} files; the index is cut short");
+        log::warn!("快速打开：文件超过 {MAX_INDEX} 个，索引已截断");
     }
     out.sort();
     out
 }
 
-/// `path` under `root`, with `/` separators. A path outside the root is shown
-/// whole.
+/// `path` 相对 `root` 的路径，使用 `/` 分隔符。根目录之外的路径会
+/// 完整显示。
 pub fn relative_path(root: &Path, path: &Path) -> String {
     let relative = path.strip_prefix(root).unwrap_or(path);
     let mut text = String::new();
@@ -251,37 +245,34 @@ pub fn relative_path(root: &Path, path: &Path) -> String {
     text
 }
 
-/// Reads a text file, refusing binaries, files over [`MAX_FILE_BYTES`] and
-/// anything that is not UTF-8. A leading byte-order mark is dropped.
+/// 读取文本文件，拒绝二进制文件、超过 [`MAX_FILE_BYTES`] 的文件以及
+/// 不是 UTF-8 的内容。开头的字节序标记会被丢弃。
 pub fn read_text(path: &Path) -> Result<String, String> {
     let meta = std::fs::metadata(path).map_err(|error| format!("{error}"))?;
     if !meta.is_file() {
-        return Err("not a file".to_string());
+        return Err("不是文件".to_string());
     }
     if meta.len() > MAX_FILE_BYTES {
         return Err(format!(
-            "the file is {:.1} MB; the editor opens up to {:.0} MB",
+            "文件为 {:.1} MB；编辑器最多打开 {:.0} MB",
             meta.len() as f64 / (1024.0 * 1024.0),
             MAX_FILE_BYTES as f64 / (1024.0 * 1024.0)
         ));
     }
     let bytes = std::fs::read(path).map_err(|error| format!("{error}"))?;
     if bytes.iter().take(8 * 1024).any(|byte| *byte == 0) {
-        return Err("this looks like a binary file".to_string());
+        return Err("这看起来是二进制文件".to_string());
     }
-    let text = String::from_utf8(bytes).map_err(|_| "only UTF-8 text is supported".to_string())?;
-    Ok(text
-        .strip_prefix('\u{feff}')
-        .unwrap_or(&text)
-        .to_string())
+    let text = String::from_utf8(bytes).map_err(|_| "目前只支持 UTF-8 文本".to_string())?;
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
-/// The path a prompt's text names. Relative paths resolve from `root`, or from
-/// the process's folder when no workspace is open. `~` names the user's home.
+/// 提示文本所指的路径。相对路径从 `root` 解析；未打开工作区时从
+/// 进程所在文件夹解析。`~` 表示用户主目录。
 pub fn resolve(root: Option<&Path>, input: &str) -> Result<PathBuf, String> {
     let trimmed = input.trim().trim_matches('"').trim();
     if trimmed.is_empty() {
-        return Err("enter a path".to_string());
+        return Err("请输入路径".to_string());
     }
     if let Some(rest) = trimmed
         .strip_prefix("~/")
@@ -290,7 +281,7 @@ pub fn resolve(root: Option<&Path>, input: &str) -> Result<PathBuf, String> {
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(PathBuf::from)
-            .ok_or_else(|| "this system names no home folder".to_string())?;
+            .ok_or_else(|| "此系统没有主目录".to_string())?;
         return Ok(home.join(rest));
     }
     let path = PathBuf::from(trimmed);
@@ -301,7 +292,7 @@ pub fn resolve(root: Option<&Path>, input: &str) -> Result<PathBuf, String> {
         Some(root) => Ok(root.join(path)),
         None => std::env::current_dir()
             .map(|dir| dir.join(path))
-            .map_err(|error| format!("this process has no current folder: {error}")),
+            .map_err(|error| format!("当前进程没有工作目录：{error}")),
     }
 }
 

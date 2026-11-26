@@ -1,6 +1,6 @@
-//! ElyCode's window: the explorer, the documents, the editor tabs and the
-//! overlays that tie them together. The shell and the editor surface come from
-//! Ely GPUI Component; the file work is plain `std`.
+//! ElyCode 的窗口：资源管理器、文档、编辑器标签页，以及
+//! 将它们组织在一起的各个浮层。窗口外壳和编辑器界面来自
+//! Ely GPUI Component；文件操作则仅使用 `std`。
 
 use std::{
     collections::HashMap,
@@ -13,7 +13,7 @@ use ely_gpui_component::{
     buttons::{Button, ButtonVariant, IconButton},
     editor::{
         CodeEditor, CompletionItem, Diagnostic, EditorEvent, FileHits, FindOptions, FindWidget,
-        HoverInfo, LineNumbers, SearchPanel, SymbolKind, SymbolOutline, find_all,
+        HoverInfo, LineNumbers, Metrics, SearchPanel, SymbolKind, SymbolOutline, find_all,
     },
     forms::{
         FontPicker, Highlight, InputEvent, Slider, TextInput, code_highlights_with,
@@ -37,20 +37,21 @@ use serde_json::Value;
 
 use crate::{
     files::{self, FileTree},
-    lsp, search, settings, symbols,
+    lsp, search, settings,
     settings::{CustomPalette, Settings, ThemeChoice},
+    symbols,
 };
 
-/// The app's identity, shared by the macOS bundle and the Linux desktop entry.
+/// 应用标识，由 macOS 应用包和 Linux 桌面入口共用。
 pub const APP_ID: &str = "com.elycode.editor";
 
-/// The window's title.
+/// 窗口标题。
 pub const TITLE: &str = "ElyCode";
 
-/// The key context the editor's own shortcuts sit above.
+/// 编辑器自身快捷键所处的按键上下文。
 const CONTEXT: &str = "ElyCode";
 
-/// How long a notice stays in the status bar.
+/// 通知在状态栏中停留的时长。
 const NOTICE: Duration = Duration::from_secs(5);
 
 actions!(
@@ -83,7 +84,7 @@ actions!(
     ]
 );
 
-/// The one overlay that can be open at a time.
+/// 同一时间只能打开一个浮层。
 #[derive(Default)]
 enum Overlay {
     #[default]
@@ -101,7 +102,7 @@ enum Overlay {
     CloseTab(usize),
 }
 
-/// The overlay in a form that can be read without borrowing the prompt.
+/// 无需借用提示框即可读取的浮层形式。
 #[derive(Clone, Copy)]
 enum OverlayKind {
     QuickOpen,
@@ -120,7 +121,7 @@ enum OverlayKind {
     CloseTab(usize),
 }
 
-/// A path asked for in a small card over the window.
+/// 在窗口上方的小卡片中请求输入的路径。
 struct Prompt {
     kind: PromptKind,
     input: Entity<TextInput>,
@@ -201,6 +202,23 @@ enum LspRequest {
     },
 }
 
+/// 光标拖尾的一个屏幕位置。
+#[derive(Clone, Copy)]
+struct TrailPoint {
+    x: f32,
+    y: f32,
+    height: f32,
+    /// 文档行，从 0 开始。
+    line: usize,
+}
+
+/// 一次光标换行/远距离移动的拖尾动画。
+struct CursorTrail {
+    from: TrailPoint,
+    to: TrailPoint,
+    generation: u64,
+}
+
 /// 文件内查找/替换的状态与输入框。
 struct FindUi {
     query: Entity<TextInput>,
@@ -220,7 +238,11 @@ struct FindUi {
 }
 
 impl FindUi {
-    fn new(query: Entity<TextInput>, replacement: Entity<TextInput>, query_changed: Subscription) -> Self {
+    fn new(
+        query: Entity<TextInput>,
+        replacement: Entity<TextInput>,
+        query_changed: Subscription,
+    ) -> Self {
         Self {
             query,
             replacement,
@@ -235,7 +257,7 @@ impl FindUi {
     }
 }
 
-/// What a prompt's path is for.
+/// 提示框所请求路径的用途。
 #[derive(Clone, Copy)]
 enum PromptKind {
     OpenFolder,
@@ -244,21 +266,21 @@ enum PromptKind {
     BackgroundImage,
 }
 
-/// One open document and the editor that shows it.
+/// 一个已打开的文档及其用于显示的编辑器。
 struct Document {
-    /// Stable for as long as the document stays open; the tab and the tree use it.
+    /// 文档打开期间保持稳定；标签页和文件树都使用它。
     id: SharedString,
-    /// The name the tab shows.
+    /// 标签页显示的名称。
     title: SharedString,
-    /// Where it lives, or none until an untitled document is saved.
+    /// 文档所在位置；未命名文档在保存前为空。
     path: Option<PathBuf>,
-    /// The language the status bar names.
+    /// 状态栏中显示的语言名称。
     language: SharedString,
-    /// The text surface.
+    /// 文本编辑界面。
     editor: Entity<CodeEditor>,
-    /// The text as last read or written, for the dirty mark.
+    /// 上次读取或写入的文本，用于判断未保存标记。
     saved: String,
-    /// Whether the text moved on from `saved`.
+    /// 文本是否已偏离 `saved`。
     dirty: bool,
     /// 固定标签：不响应关闭按钮，直到被取消固定。
     pinned: bool,
@@ -268,30 +290,30 @@ struct Document {
     _moved: Subscription,
 }
 
-/// One status line's notice.
+/// 状态栏中的一条通知。
 struct Notice {
     text: SharedString,
     error: bool,
 }
 
-/// The explorer's width state, kept in the window so it survives a render.
+/// 资源管理器的宽度状态，保存在窗口中，因此能在多次渲染间保留。
 struct Width {
     collapsed: bool,
     generation: u64,
     changed: Instant,
 }
 
-/// What the window shows and the files it holds.
+/// 窗口所显示的内容及其包含的文件。
 pub struct ElyCodeApp {
     focus: FocusHandle,
     settings: Settings,
     workspace: Option<PathBuf>,
     tree: Option<FileTree>,
-    /// Every text path under the workspace, relative and sorted, for quick open.
+    /// 工作区下所有文本文件的路径，均为相对路径并已排序，供快速打开使用。
     files: Vec<SharedString>,
     docs: Vec<Document>,
     active: Option<usize>,
-    /// The primary cursor of the active document, for the status bar.
+    /// 活动文档的主光标位置，供状态栏使用。
     cursor: (usize, usize),
     untitled: usize,
     overlay: Overlay,
@@ -312,7 +334,10 @@ pub struct ElyCodeApp {
     pending_lsp_open: Option<LspOpen>,
     /// 下一次渲染时把键盘焦点交给窗口根节点（例如悬停卡片出现时）。
     focus_root: bool,
-    /// Whether the next render should hand focus back to the active editor.
+    cursor_trail: Option<CursorTrail>,
+    trail_last: Option<TrailPoint>,
+    trail_generation: u64,
+    /// 下一次渲染是否应把焦点还给活动编辑器。
     pending_focus: bool,
     notice: Option<Notice>,
     notice_serial: u64,
@@ -320,8 +345,8 @@ pub struct ElyCodeApp {
 }
 
 impl ElyCodeApp {
-    /// The window's content, optionally on `workspace`, optionally showing
-    /// `initial_file`.
+    /// 窗口内容，可选择基于 `workspace`，并可选显示
+    /// `initial_file`。
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -337,18 +362,10 @@ impl ElyCodeApp {
             }
         });
         if let Some(custom) = &settings.custom_light {
-            Theme::set_palette(
-                Mode::Light,
-                Some(custom.apply(Palette::light(false))),
-                cx,
-            );
+            Theme::set_palette(Mode::Light, Some(custom.apply(Palette::light(false))), cx);
         }
         if let Some(custom) = &settings.custom_dark {
-            Theme::set_palette(
-                Mode::Dark,
-                Some(custom.apply(Palette::dark(false))),
-                cx,
-            );
+            Theme::set_palette(Mode::Dark, Some(custom.apply(Palette::dark(false))), cx);
         }
         if let Some(font) = settings.ui_font.clone() {
             Theme::update(cx, |theme| theme.font_family = font.into());
@@ -384,6 +401,9 @@ impl ElyCodeApp {
             hover: None,
             pending_lsp_open: None,
             focus_root: false,
+            cursor_trail: None,
+            trail_last: None,
+            trail_generation: 0,
             pending_focus: false,
             notice: None,
             notice_serial: 0,
@@ -398,7 +418,7 @@ impl ElyCodeApp {
         app
     }
 
-    /// Binds the window's commands and the one that quits the app.
+    /// 绑定窗口的命令以及退出应用的命令。
     pub fn bind_keys(cx: &mut App) {
         #[cfg(target_os = "macos")]
         let bindings = vec![
@@ -457,19 +477,15 @@ impl ElyCodeApp {
     }
 
     // ---------------------------------------------------------------------
-    // Files and documents
+    // 文件与文档
     // ---------------------------------------------------------------------
 
     fn load_workspace(&mut self, root: PathBuf, quiet: bool, cx: &mut Context<Self>) {
         let root = std::path::absolute(&root).unwrap_or(root);
         if !root.is_dir() {
-            log::error!("workspace: {} is not a folder", root.display());
+            log::error!("工作区：{} 不是文件夹", root.display());
             if !quiet {
-                self.set_notice(
-                    format!("{} is not a folder", root.display()),
-                    true,
-                    cx,
-                );
+                self.set_notice(format!("{} 不是文件夹", root.display()), true, cx);
             }
             return;
         }
@@ -499,7 +515,7 @@ impl ElyCodeApp {
         }
         self.persist();
         if !quiet {
-            self.set_notice(format!("Opened {name}"), false, cx);
+            self.set_notice(format!("已打开 {name}"), false, cx);
             cx.notify();
         }
     }
@@ -520,9 +536,9 @@ impl ElyCodeApp {
             match std::env::current_dir() {
                 Ok(dir) => dir.join(path),
                 Err(error) => {
-                    log::error!("editor: no current folder: {error}");
+                    log::error!("编辑器：没有当前文件夹：{error}");
                     if !quiet {
-                        self.set_notice(format!("No current folder: {error}"), true, cx);
+                        self.set_notice(format!("没有当前文件夹：{error}"), true, cx);
                     }
                     return;
                 }
@@ -550,9 +566,9 @@ impl ElyCodeApp {
         let text = match files::read_text(&path) {
             Ok(text) => text,
             Err(error) => {
-                log::error!("editor: {}: {error}", path.display());
+                log::error!("编辑器：{}：{error}", path.display());
                 if !quiet {
-                    self.set_notice(format!("{}: {error}", path.display()), true, cx);
+                    self.set_notice(format!("{}：{error}", path.display()), true, cx);
                 }
                 return;
             }
@@ -560,7 +576,7 @@ impl ElyCodeApp {
         let title: SharedString = path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Untitled".to_string())
+            .unwrap_or_else(|| "未命名".to_string())
             .into();
         let id: SharedString = self.doc_id_for(&path).into();
         let language: SharedString = language_label(&path).into();
@@ -610,7 +626,7 @@ impl ElyCodeApp {
             let language = self.docs[ix].language.clone();
             let text = self.docs[ix].editor.read(cx).text().to_string();
             self.lsp_open_document(&path, language.as_ref(), &text, cx);
-            self.set_notice(format!("Opened {title}"), false, cx);
+            self.set_notice(format!("已打开 {title}"), false, cx);
             cx.notify();
         }
     }
@@ -633,15 +649,126 @@ impl ElyCodeApp {
                 .position(|doc| doc.editor.entity_id() == id)
             {
                 if this.active == Some(ix) {
-                    let cursor = editor.read(cx).position();
-                    if this.cursor != cursor {
-                        this.cursor = cursor;
+                    let (position, metrics, top_line) = {
+                        let editor = editor.read(cx);
+                        (editor.position(), editor.metrics(), editor.top_line())
+                    };
+                    let animate = this.cursor != position;
+                    if animate {
+                        this.cursor = position;
+                    }
+                    let had_trail = this.cursor_trail.is_some();
+                    this.capture_caret(position, metrics, top_line, animate, cx);
+                    if animate || (had_trail && this.cursor_trail.is_none()) {
                         cx.notify();
                     }
                 }
             }
         });
         (changed, moved)
+    }
+
+    /// 记录光标在窗口里的近似位置；换行或远距离移动时生成一段拖尾动画。
+    fn capture_caret(
+        &mut self,
+        position: (usize, usize),
+        metrics: Metrics,
+        top_line: Option<usize>,
+        animate: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(point) = caret_point(position, metrics, top_line) else {
+            return;
+        };
+        let previous = self.trail_last;
+        self.trail_last = Some(point);
+        if !self.settings.cursor_trail || cx.theme().reduced_motion {
+            self.cursor_trail = None;
+            return;
+        }
+        let Some(previous) = previous else {
+            self.cursor_trail = None;
+            return;
+        };
+        let moved_line = previous.line != point.line;
+        let moved_far = (previous.x - point.x).abs() > f32::from(metrics.advance).max(1.0) * 4.0;
+        let moved = (previous.x - point.x).abs() + (previous.y - point.y).abs() > 1.0;
+        if animate && moved && (moved_line || moved_far) {
+            self.trail_generation += 1;
+            let generation = self.trail_generation;
+            self.cursor_trail = Some(CursorTrail {
+                from: previous,
+                to: point,
+                generation,
+            });
+            let duration = motion::duration(Duration::from_millis(170), cx);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(duration).await;
+                let _ = this.update(cx, |this, cx| {
+                    if this
+                        .cursor_trail
+                        .as_ref()
+                        .is_some_and(|trail| trail.generation == generation)
+                    {
+                        this.cursor_trail = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        } else if !animate {
+            self.cursor_trail = None;
+        }
+    }
+
+    /// 光标拖尾的两层光晕：旧位置淡出，新位置滑入。
+    fn cursor_trail_element(&self, cx: &App) -> Option<AnyElement> {
+        if !self.settings.cursor_trail || cx.theme().reduced_motion {
+            return None;
+        }
+        let trail = self.cursor_trail.as_ref()?;
+        let (from, to, generation) = (trail.from, trail.to, trail.generation);
+        let duration = motion::duration(Duration::from_millis(170), cx);
+        let color = cx.theme().colors.focus;
+        let old = div()
+            .absolute()
+            .left(px(from.x))
+            .top(px(from.y))
+            .w(px(6.0))
+            .h(px(from.height))
+            .rounded_full()
+            .bg(color.opacity(0.18))
+            .with_animation(
+                ("cursor-old", generation),
+                Animation::new(duration).with_easing(motion::ease_out_cubic),
+                move |bar, t| bar.opacity(0.35 * (1.0 - t)),
+            );
+        let moving = div()
+            .absolute()
+            .left(px(from.x))
+            .top(px(from.y))
+            .w(px(3.0))
+            .h(px(from.height))
+            .rounded_full()
+            .bg(color.opacity(0.5))
+            .with_animation(
+                ("cursor-trail", generation),
+                Animation::new(duration).with_easing(motion::ease_out_cubic),
+                move |bar, t| {
+                    bar.left(px(from.x + (to.x - from.x) * t))
+                        .top(px(from.y + (to.y - from.y) * t))
+                        .opacity(0.5 * (1.0 - t))
+                },
+            );
+        Some(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .children([old.into_any_element(), moving.into_any_element()])
+                .into_any_element(),
+        )
     }
 
     fn document_changed(&mut self, editor: &Entity<CodeEditor>, cx: &mut Context<Self>) {
@@ -759,15 +886,14 @@ impl ElyCodeApp {
         let doc = self.docs.remove(from);
         let to = to.min(self.docs.len());
         self.docs.insert(to, doc);
-        self.active = active_id
-            .and_then(|id| self.docs.iter().position(|doc| doc.id == id));
+        self.active = active_id.and_then(|id| self.docs.iter().position(|doc| doc.id == id));
         cx.notify();
     }
 
     fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.untitled += 1;
         let n = self.untitled;
-        let title: SharedString = format!("Untitled-{n}").into();
+        let title: SharedString = format!("未命名-{n}").into();
         let id: SharedString = format!("untitled-{n}").into();
         let scale = self.settings.editor_scale;
         let editor = cx.new(|cx| {
@@ -807,7 +933,12 @@ impl ElyCodeApp {
             return;
         }
         self.active = Some(ix);
-        self.cursor = self.docs[ix].editor.read(cx).position();
+        let (position, metrics, top_line) = {
+            let editor = self.docs[ix].editor.read(cx);
+            (editor.position(), editor.metrics(), editor.top_line())
+        };
+        self.cursor = position;
+        self.capture_caret(position, metrics, top_line, false, cx);
         let focus = self.docs[ix].editor.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
     }
@@ -842,12 +973,7 @@ impl ElyCodeApp {
         }
     }
 
-    fn close_now(
-        &mut self,
-        ix: usize,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
+    fn close_now(&mut self, ix: usize, window: Option<&mut Window>, cx: &mut Context<Self>) {
         if ix >= self.docs.len() {
             return;
         }
@@ -879,6 +1005,8 @@ impl ElyCodeApp {
             }
             None => {
                 self.cursor = (1, 1);
+                self.cursor_trail = None;
+                self.trail_last = None;
                 self.pending_focus = true;
             }
         }
@@ -892,14 +1020,14 @@ impl ElyCodeApp {
                 self.save_doc(ix, cx);
             }
             Some(ix) => self.save_as_prompt(ix, false, window, cx),
-            None => self.set_notice("No file is open", false, cx),
+            None => self.set_notice("没有打开的文件", false, cx),
         }
     }
 
     fn save_as_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.active {
             Some(ix) => self.save_as_prompt(ix, false, window, cx),
-            None => self.set_notice("No file is open", false, cx),
+            None => self.set_notice("没有打开的文件", false, cx),
         }
     }
 
@@ -927,11 +1055,7 @@ impl ElyCodeApp {
                 true
             }
             Err(error) => {
-                self.set_notice(
-                    format!("Could not save {}: {error}", path.display()),
-                    true,
-                    cx,
-                );
+                self.set_notice(format!("无法保存 {}：{error}", path.display()), true, cx);
                 false
             }
         }
@@ -961,9 +1085,12 @@ impl ElyCodeApp {
             })
             .unwrap_or_default();
         self.open_prompt(
-            PromptKind::SaveAs { doc: ix, close_after },
+            PromptKind::SaveAs {
+                doc: ix,
+                close_after,
+            },
             initial,
-            "A file path",
+            "文件路径",
             window,
             cx,
         );
@@ -991,7 +1118,7 @@ impl ElyCodeApp {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         if ix >= self.docs.len() {
-            return Err("the tab closed before it could be saved".to_string());
+            return Err("标签页已关闭，无法保存".to_string());
         }
         let text = self.docs[ix].editor.read(cx).text().to_string();
         let old_path = self.docs[ix].path.clone();
@@ -1001,15 +1128,15 @@ impl ElyCodeApp {
             .filter(|parent| !parent.as_os_str().is_empty())
         {
             std::fs::create_dir_all(parent)
-                .map_err(|error| format!("{} does not make: {error}", parent.display()))?;
+                .map_err(|error| format!("无法创建 {}：{error}", parent.display()))?;
         }
         std::fs::write(&path, &text)
-            .map_err(|error| format!("{} does not write: {error}", path.display()))?;
+            .map_err(|error| format!("无法写入 {}：{error}", path.display()))?;
         let path = std::path::absolute(&path).unwrap_or(path);
         let title: SharedString = path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
-            .unwrap_or_else(|| "Untitled".to_string())
+            .unwrap_or_else(|| "未命名".to_string())
             .into();
         let id: SharedString = self.doc_id_for(&path).into();
         let language: SharedString = language_label(&path).into();
@@ -1022,10 +1149,7 @@ impl ElyCodeApp {
             doc.saved = text;
             doc.dirty = false;
         }
-        if old_path
-            .as_deref()
-            .is_some_and(|old| old != path.as_path())
-        {
+        if old_path.as_deref().is_some_and(|old| old != path.as_path()) {
             if let Some(old) = old_path {
                 self.lsp_close_document(&old);
             }
@@ -1076,13 +1200,7 @@ impl ElyCodeApp {
             .map(|root| root.to_string_lossy().to_string())
             .or_else(|| self.settings.last_folder.clone())
             .unwrap_or_default();
-        self.open_prompt(
-            PromptKind::OpenFolder,
-            initial,
-            "Path to a folder",
-            window,
-            cx,
-        );
+        self.open_prompt(PromptKind::OpenFolder, initial, "文件夹路径", window, cx);
     }
 
     fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) {
@@ -1100,11 +1218,7 @@ impl ElyCodeApp {
                 self.overlay = Overlay::None;
                 match files::resolve(self.workspace.as_deref(), &text) {
                     Ok(path) if path.is_dir() => self.load_workspace(path, false, cx),
-                    Ok(path) => self.set_notice(
-                        format!("{} is not a folder", path.display()),
-                        true,
-                        cx,
-                    ),
+                    Ok(path) => self.set_notice(format!("{} 不是文件夹", path.display()), true, cx),
                     Err(error) => self.set_notice(error, true, cx),
                 }
             }
@@ -1133,11 +1247,9 @@ impl ElyCodeApp {
                         self.set_wallpaper_path(Some(path), cx);
                         self.set_notice("已设置背景图片", false, cx);
                     }
-                    Ok(path) => self.set_notice(
-                        format!("{} 不是图片文件", path.display()),
-                        true,
-                        cx,
-                    ),
+                    Ok(path) => {
+                        self.set_notice(format!("{} 不是图片文件", path.display()), true, cx)
+                    }
                     Err(error) => self.set_notice(error, true, cx),
                 }
             }
@@ -1153,7 +1265,7 @@ impl ElyCodeApp {
         } else if let Some(root) = &self.workspace {
             self.open_path(root.join(path), window, cx, false, true);
         } else {
-            self.set_notice("Open a folder first", false, cx);
+            self.set_notice("请先打开一个文件夹", false, cx);
         }
     }
 
@@ -1233,7 +1345,7 @@ impl ElyCodeApp {
     }
 
     // ---------------------------------------------------------------------
-    // Appearance and commands
+    // 外观与命令
     // ---------------------------------------------------------------------
 
     /// 是否有可用的背景图片。
@@ -1326,9 +1438,7 @@ impl ElyCodeApp {
                     .position(|doc| doc.path.as_deref() == Some(path.as_path()))
                 {
                     let editor = self.docs[ix].editor.clone();
-                    editor.update(cx, |editor, cx| {
-                        editor.set_diagnostics(Vec::new(), cx)
-                    });
+                    editor.update(cx, |editor, cx| editor.set_diagnostics(Vec::new(), cx));
                 }
             }
             self.lsp_problems.clear();
@@ -1342,12 +1452,7 @@ impl ElyCodeApp {
         cx.notify();
     }
 
-    fn set_theme(
-        &mut self,
-        choice: ThemeChoice,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn set_theme(&mut self, choice: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.theme = choice;
         let mode = match choice {
             ThemeChoice::Light => Mode::Light,
@@ -1390,36 +1495,26 @@ impl ElyCodeApp {
     }
 
     /// 打开文件内查找；`show_replace` 为真时同时展开替换行。
-    fn open_find(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-        show_replace: bool,
-    ) {
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>, show_replace: bool) {
         if self.active.is_none() {
             self.set_notice("没有打开的文档", false, cx);
             return;
         }
         if self.find.is_none() {
-            let query = cx.new(|cx| {
-                TextInput::new(window, cx)
-                    .placeholder("查找")
-                    .label("查找")
-            });
+            let query = cx.new(|cx| TextInput::new(window, cx).placeholder("查找").label("查找"));
             let replacement = cx.new(|cx| {
                 TextInput::new(window, cx)
                     .placeholder("替换为")
                     .label("替换为")
             });
-            let query_changed =
-                cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
-                    if *event == InputEvent::Changed {
-                        if let Some(find) = &mut this.find {
-                            find.current = 0;
-                        }
-                        cx.notify();
+            let query_changed = cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
+                if *event == InputEvent::Changed {
+                    if let Some(find) = &mut this.find {
+                        find.current = 0;
                     }
-                });
+                    cx.notify();
+                }
+            });
             self.find = Some(FindUi::new(query, replacement, query_changed));
         }
         if let Some(find) = &mut self.find {
@@ -1650,13 +1745,7 @@ impl ElyCodeApp {
             return;
         }
         let initial = format!("{}:{}", self.cursor.0, self.cursor.1);
-        self.open_prompt(
-            PromptKind::GoToLine,
-            initial,
-            "行号，或行:列",
-            window,
-            cx,
-        );
+        self.open_prompt(PromptKind::GoToLine, initial, "行号，或行:列", window, cx);
     }
 
     /// 解析“行”或“行:列”，把光标移到对应位置。
@@ -1766,14 +1855,7 @@ impl ElyCodeApp {
         let timer = executor.clone();
         let task = executor.spawn(async move {
             timer.timer(Duration::from_millis(180)).await;
-            search::search_workspace(
-                &root,
-                &files,
-                &query,
-                FindOptions::default(),
-                500,
-                4000,
-            )
+            search::search_workspace(&root, &files, &query, FindOptions::default(), 500, 4000)
         });
         cx.spawn(async move |this, cx| {
             let outcome = task.await;
@@ -1860,12 +1942,7 @@ impl ElyCodeApp {
     }
 
     /// 打开索引中的第 `ix` 个符号。
-    fn open_project_symbol(
-        &mut self,
-        ix: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn open_project_symbol(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(symbol) = self
             .project_symbols
             .as_ref()
@@ -1884,12 +1961,7 @@ impl ElyCodeApp {
     }
 
     /// 把当前编辑器光标移到某一行的行首。
-    fn jump_active_to_line(
-        &mut self,
-        line: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn jump_active_to_line(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ix) = self.active else {
             return;
         };
@@ -1929,9 +2001,10 @@ impl ElyCodeApp {
             let local = symbols::name_in_line(line_text, name).unwrap_or(0..0);
             (line, start + local.start..start + local.end)
         };
-        let column = range.start.saturating_sub(
-            editor.read(cx).buffer().offset(line, 0),
-        ) + 1;
+        let column = range
+            .start
+            .saturating_sub(editor.read(cx).buffer().offset(line, 0))
+            + 1;
         editor.update(cx, |editor, cx| editor.select([range], cx));
         self.cursor = (line + 1, column);
         let focus = editor.read(cx).focus_handle(cx);
@@ -1979,10 +2052,8 @@ impl ElyCodeApp {
                     });
                     match lsp.request("textDocument/definition", params) {
                         Ok(id) => {
-                            self.lsp_pending.insert(
-                                id,
-                                LspRequest::Definition { name: name.clone() },
-                            );
+                            self.lsp_pending
+                                .insert(id, LspRequest::Definition { name: name.clone() });
                             return;
                         }
                         Err(error) => {
@@ -2213,7 +2284,7 @@ impl ElyCodeApp {
                 lsp::Event::Message(message) => self.handle_lsp_message(message, cx),
                 lsp::Event::Stderr(line) => {
                     if !line.trim().is_empty() {
-                        log::warn!("语言服务器 stderr: {line}");
+                        log::warn!("语言服务器标准错误：{line}");
                     }
                 }
                 lsp::Event::Exited(reason) => {
@@ -2231,9 +2302,14 @@ impl ElyCodeApp {
 
     /// 语言服务器退出后清掉诊断与会话。
     fn lsp_stopped(&mut self, cx: &mut Context<Self>) {
+        let was_initialized = self.lsp_initialized;
         self.lsp = None;
         self.lsp_initialized = false;
         self.lsp_pending.clear();
+        // 没握手就退出的，多半是找不到 rust-analyzer；先不再自动重试，避免每次打开文件都弹提示。
+        if !was_initialized {
+            self.lsp_failed = true;
+        }
         let paths: Vec<PathBuf> = self.lsp_problems.keys().cloned().collect();
         for path in &paths {
             if let Some(ix) = self
@@ -2408,12 +2484,7 @@ impl ElyCodeApp {
     }
 
     /// 处理服务器通知，主要是诊断。
-    fn handle_lsp_notification(
-        &mut self,
-        method: &str,
-        params: Value,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_lsp_notification(&mut self, method: &str, params: Value, cx: &mut Context<Self>) {
         match method {
             "textDocument/publishDiagnostics" => {
                 let Some(uri) = params.get("uri").and_then(Value::as_str) else {
@@ -2441,17 +2512,13 @@ impl ElyCodeApp {
                     };
                     let start = lsp_position(range.get("start"));
                     let end = lsp_position(range.get("end"));
-                    let (Some((line, character)), Some((end_line, end_character))) =
-                        (start, end)
+                    let (Some((line, character)), Some((end_line, end_character))) = (start, end)
                     else {
                         continue;
                     };
                     let start = lsp::offset_of(&text, line, character);
                     let end = lsp::offset_of(&text, end_line, end_character);
-                    if start > end
-                        || !text.is_char_boundary(start)
-                        || !text.is_char_boundary(end)
-                    {
+                    if start > end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
                         continue;
                     }
                     let mut message = raw
@@ -2486,7 +2553,7 @@ impl ElyCodeApp {
             }
             "window/logMessage" => {
                 if let Some(message) = params.get("message").and_then(Value::as_str) {
-                    log::info!("语言服务器: {message}");
+                    log::info!("语言服务器：{message}");
                 }
             }
             _ => {}
@@ -2504,10 +2571,7 @@ impl ElyCodeApp {
             let head = editor.primary().head;
             let word_start = editor.buffer().word_start(head);
             let text = editor.text().to_string();
-            let prefix = text
-                .get(word_start..head)
-                .unwrap_or_default()
-                .to_string();
+            let prefix = text.get(word_start..head).unwrap_or_default().to_string();
             (
                 self.docs[ix].path.clone(),
                 self.docs[ix].language.clone(),
@@ -2521,14 +2585,7 @@ impl ElyCodeApp {
             self.set_notice("未命名文档暂时没有补全", false, cx);
             return;
         };
-        self.open_local_completion(
-            path.clone(),
-            head,
-            word_start,
-            &text,
-            &prefix,
-            cx,
-        );
+        self.open_local_completion(path.clone(), head, word_start, &text, &prefix, cx);
         if language.as_ref() != "Rust" {
             return;
         }
@@ -2639,9 +2696,7 @@ impl ElyCodeApp {
                     return;
                 };
                 let data = run_data.clone();
-                let _ = run.update(cx, |this, cx| {
-                    this.insert_completion(data, ix, window, cx)
-                });
+                let _ = run.update(cx, |this, cx| this.insert_completion(data, ix, window, cx));
             })
             .into_any_element(),
         )
@@ -2671,10 +2726,7 @@ impl ElyCodeApp {
         let text = editor.read(cx).text().to_string();
         let start = data.word_start.min(text.len());
         let end = data.head.min(text.len());
-        if start > end
-            || !text.is_char_boundary(start)
-            || !text.is_char_boundary(end)
-        {
+        if start > end || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
             self.set_notice("补全位置已失效", false, cx);
             return;
         }
@@ -2725,11 +2777,7 @@ impl ElyCodeApp {
                 Ok(id) => {
                     self.lsp_pending.insert(id, LspRequest::Hover { path });
                 }
-                Err(error) => self.set_notice(
-                    format!("悬停请求失败：{error}"),
-                    true,
-                    cx,
-                ),
+                Err(error) => self.set_notice(format!("悬停请求失败：{error}"), true, cx),
             }
         }
     }
@@ -3065,12 +3113,7 @@ impl ElyCodeApp {
                         symbol.path,
                         symbol.line + 1
                     ),
-                    None => format!(
-                        "{}  ·  {}:{}",
-                        symbol.name,
-                        symbol.path,
-                        symbol.line + 1
-                    ),
+                    None => format!("{}  ·  {}:{}", symbol.name, symbol.path, symbol.line + 1),
                 };
                 Command::new(format!("symbol:{ix}"), label).icon(symbol.kind.icon())
             })
@@ -3109,7 +3152,7 @@ impl ElyCodeApp {
 
     fn open_quick_open(&mut self, cx: &mut Context<Self>) {
         if self.workspace.is_none() {
-            self.set_notice("Open a folder first", false, cx);
+            self.set_notice("请先打开一个文件夹", false, cx);
             return;
         }
         self.pending_focus = false;
@@ -3117,12 +3160,7 @@ impl ElyCodeApp {
         cx.notify();
     }
 
-    fn run_command(
-        &mut self,
-        value: &SharedString,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn run_command(&mut self, value: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
         match value.as_ref() {
             "file.new" => self.new_file(window, cx),
             "file.open_folder" => self.open_folder_prompt(window, cx),
@@ -3153,7 +3191,7 @@ impl ElyCodeApp {
             "view.settings" => self.open_settings(window, cx),
             "view.appearance" => self.open_appearance(window, cx),
             "app.quit" => cx.quit(),
-            other => log::warn!("commands: nothing runs {other}"),
+            other => log::warn!("命令：没有可执行 {other}"),
         }
     }
 
@@ -3210,7 +3248,7 @@ impl ElyCodeApp {
     }
 
     // ---------------------------------------------------------------------
-    // Rendering
+    // 渲染
     // ---------------------------------------------------------------------
 
     fn title_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -3234,33 +3272,41 @@ impl ElyCodeApp {
         let this = cx.entity();
 
         let button = |id: &'static str, icon: IconName, tip: &'static str| {
-            IconButton::new(id, icon)
-                .size(ControlSize::Sm)
-                .tooltip(tip)
+            IconButton::new(id, icon).size(ControlSize::Sm).tooltip(tip)
         };
 
         let toggle_sidebar = {
             let this = this.clone();
-            button("title-sidebar", IconName::PanelLeft, "Toggle sidebar (Ctrl/Cmd+B)")
-                .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.set_sidebar(!this.settings.sidebar, cx)
-                    });
-                })
+            button(
+                "title-sidebar",
+                IconName::PanelLeft,
+                "显示或隐藏侧栏（Ctrl/Cmd+B）",
+            )
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| this.set_sidebar(!this.settings.sidebar, cx));
+            })
         };
         let quick_open = {
             let this = this.clone();
-            button("title-quick-open", IconName::Search, "Quick open (Ctrl/Cmd+P)")
-                .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| this.open_quick_open(cx));
-                })
+            button(
+                "title-quick-open",
+                IconName::Search,
+                "快速打开（Ctrl/Cmd+P）",
+            )
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| this.open_quick_open(cx));
+            })
         };
         let commands = {
             let this = this.clone();
-            button("title-commands", IconName::Command, "Commands (Ctrl/Cmd+Shift+P)")
-                .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| this.open_commands(cx));
-                })
+            button(
+                "title-commands",
+                IconName::Command,
+                "命令面板（Ctrl/Cmd+Shift+P）",
+            )
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| this.open_commands(cx));
+            })
         };
         let theme_button = {
             let this = this.clone();
@@ -3269,27 +3315,23 @@ impl ElyCodeApp {
             } else {
                 IconName::Moon
             };
-            button("title-theme", icon, "Toggle theme").on_click(move |_, _, cx| {
+            button("title-theme", icon, "切换主题").on_click(move |_, _, cx| {
                 let _ = this.update(cx, |this, cx| this.toggle_theme(cx));
             })
         };
         let glass_button = {
             let this = this.clone();
-            button("title-glass", IconName::Layers, "Toggle glass").on_click(
-                move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.set_glass(!this.settings.glass, window, cx)
-                    });
-                },
-            )
+            button("title-glass", IconName::Layers, "切换毛玻璃").on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_glass(!this.settings.glass, window, cx)
+                });
+            })
         };
         let settings = {
             let this = this.clone();
-            button("title-settings", IconName::Settings, "Settings").on_click(
-                move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.open_settings(window, cx));
-                },
-            )
+            button("title-settings", IconName::Settings, "设置").on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.open_settings(window, cx));
+            })
         };
 
         let brand = div()
@@ -3297,7 +3339,11 @@ impl ElyCodeApp {
             .flex_none()
             .items_center()
             .gap_2()
-            .child(Icon::new(IconName::Code).size(IconSize::Sm).color(colors.fg))
+            .child(
+                Icon::new(IconName::Code)
+                    .size(IconSize::Sm)
+                    .color(colors.fg),
+            )
             .child(
                 div()
                     .text_size(text_sm)
@@ -3321,21 +3367,16 @@ impl ElyCodeApp {
             .gap_1()
             .child(toggle_sidebar)
             .child(brand);
-        let middle = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(text_sm)
-                    .text_color(colors.fg_muted)
-                    .child(doc_title),
-            );
+        let middle = div().flex_1().min_w_0().flex().justify_center().child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(text_sm)
+                .text_color(colors.fg_muted)
+                .child(doc_title),
+        );
         let trailing = div()
             .flex()
             .flex_none()
@@ -3348,11 +3389,7 @@ impl ElyCodeApp {
             .child(settings)
             .children((!cfg!(target_os = "macos")).then(|| WindowControls::new("window-controls")));
 
-        let background = if translucent {
-            colors.glass
-        } else {
-            colors.bg
-        };
+        let background = if translucent { colors.glass } else { colors.bg };
         let bar = drag_region("titlebar", window, cx)
             .flex()
             .flex_none()
@@ -3465,14 +3502,14 @@ impl ElyCodeApp {
                     .text_size(theme.text_size(TextSize::Xs))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors.fg_subtle)
-                    .child("EXPLORER"),
+                    .child("资源管理器"),
             )
             .child({
                 let new_file = {
                     let this = this.clone();
                     IconButton::new("explorer-new", IconName::FilePlus)
                         .size(ControlSize::Sm)
-                        .tooltip("New file")
+                        .tooltip("新建文件")
                         .on_click(move |_, window, cx| {
                             let _ = this.update(cx, |this, cx| this.new_file(window, cx));
                         })
@@ -3481,17 +3518,16 @@ impl ElyCodeApp {
                     let this = this.clone();
                     IconButton::new("explorer-open", IconName::FolderOpen)
                         .size(ControlSize::Sm)
-                        .tooltip("Open folder")
+                        .tooltip("打开文件夹")
                         .on_click(move |_, window, cx| {
-                            let _ = this
-                                .update(cx, |this, cx| this.open_folder_prompt(window, cx));
+                            let _ = this.update(cx, |this, cx| this.open_folder_prompt(window, cx));
                         })
                 };
                 let refresh = {
                     let this = this.clone();
                     IconButton::new("explorer-refresh", IconName::RefreshCw)
                         .size(ControlSize::Sm)
-                        .tooltip("Refresh")
+                        .tooltip("刷新")
                         .on_click(move |_, _, cx| {
                             let _ = this.update(cx, |this, cx| {
                                 this.refresh_index();
@@ -3588,13 +3624,11 @@ impl ElyCodeApp {
                     .cursor_pointer()
                     .when(is_active, |line| line.bg(colors.hover))
                     .hover(|style| style.bg(colors.hover))
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        window.prevent_default()
-                    })
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .on_click(move |_, window, cx| {
                         let path = path.clone();
-                        let _ = this
-                            .update(cx, |this, cx| this.tree_click(path, is_dir, window, cx));
+                        let _ =
+                            this.update(cx, |this, cx| this.tree_click(path, is_dir, window, cx));
                     })
                     .child(chevron)
                     .child(file)
@@ -3636,16 +3670,15 @@ impl ElyCodeApp {
                     div()
                         .text_size(theme.text_size(TextSize::Sm))
                         .text_color(colors.fg_subtle)
-                        .child("No folder open"),
+                        .child("未打开文件夹"),
                 )
                 .child({
                     let this = this.clone();
-                    Button::new("explorer-open-folder", "Open folder")
+                    Button::new("explorer-open-folder", "打开文件夹")
                         .size(ControlSize::Sm)
                         .variant(ButtonVariant::Secondary)
                         .on_click(move |_, window, cx| {
-                            let _ = this
-                                .update(cx, |this, cx| this.open_folder_prompt(window, cx));
+                            let _ = this.update(cx, |this, cx| this.open_folder_prompt(window, cx));
                         })
                 })
                 .into_any_element()
@@ -3682,7 +3715,7 @@ impl ElyCodeApp {
             let this = this.clone();
             IconButton::new("rail-open", IconName::FolderOpen)
                 .size(ControlSize::Sm)
-                .tooltip("Open folder")
+                .tooltip("打开文件夹")
                 .on_click(move |_, window, cx| {
                     let _ = this.update(cx, |this, cx| this.open_folder_prompt(window, cx));
                 })
@@ -3691,7 +3724,7 @@ impl ElyCodeApp {
             let this = this.clone();
             IconButton::new("rail-search", IconName::Search)
                 .size(ControlSize::Sm)
-                .tooltip("Quick open")
+                .tooltip("快速打开")
                 .on_click(move |_, _, cx| {
                     let _ = this.update(cx, |this, cx| this.open_quick_open(cx));
                 })
@@ -3700,7 +3733,7 @@ impl ElyCodeApp {
             let this = this.clone();
             IconButton::new("rail-settings", IconName::Settings)
                 .size(ControlSize::Sm)
-                .tooltip("Settings")
+                .tooltip("设置")
                 .on_click(move |_, window, cx| {
                     let _ = this.update(cx, |this, cx| this.open_settings(window, cx));
                 })
@@ -3712,7 +3745,11 @@ impl ElyCodeApp {
             .w_full()
             .pt_2()
             .gap_1()
-            .child(Icon::new(IconName::Code).size(IconSize::Sm).color(colors.accent))
+            .child(
+                Icon::new(IconName::Code)
+                    .size(IconSize::Sm)
+                    .color(colors.accent),
+            )
             .child(open)
             .child(search)
             .child(settings)
@@ -3825,11 +3862,11 @@ impl ElyCodeApp {
             .workspace
             .as_ref()
             .map(|root| folder_name(root))
-            .unwrap_or_else(|| "No folder open".to_string());
+            .unwrap_or_else(|| "未打开文件夹".to_string());
         let this = cx.entity();
         let open = {
             let this = this.clone();
-            Button::new("welcome-open", "Open folder")
+            Button::new("welcome-open", "打开文件夹")
                 .variant(ButtonVariant::Primary)
                 .on_click(move |_, window, cx| {
                     let _ = this.update(cx, |this, cx| this.open_folder_prompt(window, cx));
@@ -3837,7 +3874,7 @@ impl ElyCodeApp {
         };
         let new_file = {
             let this = this.clone();
-            Button::new("welcome-new", "New file")
+            Button::new("welcome-new", "新建文件")
                 .variant(ButtonVariant::Secondary)
                 .on_click(move |_, window, cx| {
                     let _ = this.update(cx, |this, cx| this.new_file(window, cx));
@@ -3845,7 +3882,7 @@ impl ElyCodeApp {
         };
         let commands = {
             let this = this.clone();
-            Button::new("welcome-commands", "Commands")
+            Button::new("welcome-commands", "命令面板")
                 .variant(ButtonVariant::Ghost)
                 .on_click(move |_, _, cx| {
                     let _ = this.update(cx, |this, cx| this.open_commands(cx));
@@ -3858,21 +3895,21 @@ impl ElyCodeApp {
         let recent = recent.map(|(path, _label)| {
             let this = this.clone();
             let folder = path.display().to_string();
-            Button::new("welcome-recent", "Reopen last folder")
+            Button::new("welcome-recent", "重新打开上次文件夹")
                 .variant(ButtonVariant::Link)
                 .on_click(move |_, _, cx| {
                     let path = path.clone();
                     let folder = folder.clone();
                     let _ = this.update(cx, |this, cx| {
                         this.load_workspace(path.clone(), false, cx);
-                        log::info!("workspace: reopened {folder}");
+                        log::info!("工作区：重新打开 {folder}");
                     });
                 })
         });
         let hint_keys = if cfg!(target_os = "macos") {
-            "Cmd+P quick open  ·  Cmd+Shift+P commands  ·  Cmd+S save"
+            "Cmd+P 快速打开  ·  Cmd+Shift+P 命令面板  ·  Cmd+S 保存"
         } else {
-            "Ctrl+P quick open  ·  Ctrl+Shift+P commands  ·  Ctrl+S save"
+            "Ctrl+P 快速打开  ·  Ctrl+Shift+P 命令面板  ·  Ctrl+S 保存"
         };
         let background = if self.translucent() {
             colors.bg.opacity(0.72)
@@ -3903,7 +3940,7 @@ impl ElyCodeApp {
                 div()
                     .text_size(theme.text_size(TextSize::Sm))
                     .text_color(colors.fg_muted)
-                    .child("A quiet, fast editor for code and text."),
+                    .child("安静、快速的代码与文本编辑器。"),
             )
             .child(
                 div()
@@ -4059,11 +4096,21 @@ impl ElyCodeApp {
             OverlayKind::Commands => self.command_palette_overlay(cx),
             OverlayKind::Settings => self.settings_overlay(cx),
             OverlayKind::Appearance => self.appearance_overlay(cx),
-            OverlayKind::Search => self.search_overlay(cx).unwrap_or_else(|| div().into_any_element()),
-            OverlayKind::Outline => self.outline_overlay(cx).unwrap_or_else(|| div().into_any_element()),
-            OverlayKind::Symbols => self.symbols_overlay(cx).unwrap_or_else(|| div().into_any_element()),
-            OverlayKind::Completion => self.completion_overlay(cx).unwrap_or_else(|| div().into_any_element()),
-            OverlayKind::Hover => self.hover_overlay(cx).unwrap_or_else(|| div().into_any_element()),
+            OverlayKind::Search => self
+                .search_overlay(cx)
+                .unwrap_or_else(|| div().into_any_element()),
+            OverlayKind::Outline => self
+                .outline_overlay(cx)
+                .unwrap_or_else(|| div().into_any_element()),
+            OverlayKind::Symbols => self
+                .symbols_overlay(cx)
+                .unwrap_or_else(|| div().into_any_element()),
+            OverlayKind::Completion => self
+                .completion_overlay(cx)
+                .unwrap_or_else(|| div().into_any_element()),
+            OverlayKind::Hover => self
+                .hover_overlay(cx)
+                .unwrap_or_else(|| div().into_any_element()),
             OverlayKind::OpenFolder
             | OverlayKind::SaveAs
             | OverlayKind::GoToLine
@@ -4268,10 +4315,7 @@ impl ElyCodeApp {
                     .placeholder("代码字体")
                     .label("代码字体")
             });
-            self.appearance = Some(AppearanceUi {
-                ui_font,
-                mono_font,
-            });
+            self.appearance = Some(AppearanceUi { ui_font, mono_font });
         }
         self.overlay = Overlay::Appearance;
         self.pending_focus = false;
@@ -4350,6 +4394,16 @@ impl ElyCodeApp {
 
     fn set_background_opacity(&mut self, value: f32, cx: &mut Context<Self>) {
         self.settings.background_opacity = value.clamp(0.2, 1.0);
+        self.persist();
+        cx.notify();
+    }
+
+    fn set_cursor_trail(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.cursor_trail = on;
+        if !on {
+            self.cursor_trail = None;
+            self.trail_last = None;
+        }
         self.persist();
         cx.notify();
     }
@@ -4469,9 +4523,7 @@ impl ElyCodeApp {
                 .size(ControlSize::Sm)
                 .variant(ButtonVariant::Ghost)
                 .on_click(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.set_background_image(None, window, cx)
-                    });
+                    let _ = this.update(cx, |this, cx| this.set_background_image(None, window, cx));
                 })
         };
         let opacity = {
@@ -4484,10 +4536,34 @@ impl ElyCodeApp {
             .range(0.2, 1.0)
             .step(0.02)
             .on_change(move |value, _, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.set_background_opacity(value as f32, cx)
-                });
+                let _ = this.update(cx, |this, cx| this.set_background_opacity(value as f32, cx));
             })
+        };
+        let trail_on = {
+            let this = this.clone();
+            Button::new("appearance-trail-on", "开")
+                .size(ControlSize::Sm)
+                .variant(if self.settings.cursor_trail {
+                    ButtonVariant::Subtle
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_cursor_trail(true, cx));
+                })
+        };
+        let trail_off = {
+            let this = this.clone();
+            Button::new("appearance-trail-off", "关")
+                .size(ControlSize::Sm)
+                .variant(if self.settings.cursor_trail {
+                    ButtonVariant::Ghost
+                } else {
+                    ButtonVariant::Subtle
+                })
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_cursor_trail(false, cx));
+                })
         };
         let row = |label: &'static str, control: AnyElement| {
             div()
@@ -4595,6 +4671,27 @@ impl ElyCodeApp {
                         "透明度",
                         div().w(px(260.0)).child(opacity).into_any_element(),
                     )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(text_sm)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("编辑"),
+                    )
+                    .child(row(
+                        "光标拖尾",
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(trail_on)
+                            .child(trail_off)
+                            .into_any_element(),
+                    )),
             );
         let card = div()
             .w(px(720.0))
@@ -4673,8 +4770,7 @@ impl ElyCodeApp {
                     ButtonVariant::Ghost
                 })
                 .on_click(move |_, window, cx| {
-                    let _ = this
-                        .update(cx, |this, cx| this.set_theme(value, window, cx));
+                    let _ = this.update(cx, |this, cx| this.set_theme(value, window, cx));
                 })
         };
         let theme_controls = div()
@@ -4813,7 +4909,7 @@ impl ElyCodeApp {
         };
         let config = settings::config_path()
             .map(|path| path.to_string_lossy().to_string())
-            .unwrap_or_else(|| "this platform names no config folder".to_string());
+            .unwrap_or_else(|| "此平台没有配置目录".to_string());
         let card = div()
             .w(px(560.0))
             .flex()
@@ -4935,18 +5031,9 @@ impl ElyCodeApp {
         let radius = theme.radius(Radius::Xl);
         let text_xs = theme.text_size(TextSize::Xs);
         let (title, hint) = match kind {
-            PromptKind::OpenFolder => (
-                "Open folder",
-                "A path on this machine. Relative paths resolve from the current folder.",
-            ),
-            PromptKind::SaveAs { .. } => (
-                "另存为",
-                "相对路径按工作区解析；缺少的目录会自动创建。",
-            ),
-            PromptKind::GoToLine => (
-                "跳转到行",
-                "输入行号，或“行:列”，例如 42 或 42:8。",
-            ),
+            PromptKind::OpenFolder => ("打开文件夹", "输入本机路径；相对路径按当前文件夹解析。"),
+            PromptKind::SaveAs { .. } => ("另存为", "相对路径按工作区解析；缺少的目录会自动创建。"),
+            PromptKind::GoToLine => ("跳转到行", "输入行号，或“行:列”，例如 42 或 42:8。"),
             PromptKind::BackgroundImage => (
                 "背景图片",
                 "输入图片文件路径，支持 PNG、JPG、WebP 等常见格式。",
@@ -4955,7 +5042,7 @@ impl ElyCodeApp {
         let this = cx.entity();
         let cancel = {
             let this = this.clone();
-            Button::new("prompt-cancel", "Cancel")
+            Button::new("prompt-cancel", "取消")
                 .size(ControlSize::Sm)
                 .variant(ButtonVariant::Ghost)
                 .on_click(move |_, _, cx| {
@@ -4965,7 +5052,7 @@ impl ElyCodeApp {
         let confirm = {
             let this = this.clone();
             let input = input.clone();
-            Button::new("prompt-confirm", "Confirm")
+            Button::new("prompt-confirm", "确定")
                 .size(ControlSize::Sm)
                 .variant(ButtonVariant::Primary)
                 .on_click(move |_, _, cx| {
@@ -5030,7 +5117,7 @@ impl ElyCodeApp {
         let this = cx.entity();
         let save = {
             let this = this.clone();
-            Button::new("close-save", "Save")
+            Button::new("close-save", "保存")
                 .size(ControlSize::Sm)
                 .variant(ButtonVariant::Primary)
                 .on_click(move |_, window, cx| {
@@ -5039,7 +5126,7 @@ impl ElyCodeApp {
         };
         let discard = {
             let this = this.clone();
-            Button::new("close-discard", "Discard")
+            Button::new("close-discard", "放弃")
                 .size(ControlSize::Sm)
                 .variant(ButtonVariant::Danger)
                 .on_click(move |_, window, cx| {
@@ -5048,7 +5135,7 @@ impl ElyCodeApp {
         };
         let cancel = {
             let this = this.clone();
-            Button::new("close-cancel", "Cancel")
+            Button::new("close-cancel", "取消")
                 .size(ControlSize::Sm)
                 .variant(ButtonVariant::Ghost)
                 .on_click(move |_, _, cx| {
@@ -5071,19 +5158,19 @@ impl ElyCodeApp {
                 div()
                     .text_size(theme.text_size(TextSize::Lg))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Save changes to {title}?")),
+                    .child(format!("保存对 {title} 的修改？")),
             )
             .child(
                 div()
                     .text_size(text_sm)
                     .text_color(colors.fg_muted)
-                    .child("Your changes will be lost if you close without saving."),
+                    .child("不保存直接关闭会丢失这些修改。"),
             )
             .child(
                 div()
                     .text_size(text_xs)
                     .text_color(colors.fg_subtle)
-                    .child("Untitled documents ask for a path first."),
+                    .child("未命名文档会先要求选择保存路径。"),
             )
             .child(
                 div()
@@ -5163,18 +5250,14 @@ impl Render for ElyCodeApp {
             .font_family(font)
             .text_size(base)
             .text_color(colors.fg)
-            .on_action(cx.listener(|this, _: &SaveFile, window, cx| {
-                this.save_active(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &SaveFileAs, window, cx| {
-                this.save_as_active(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &NewFile, window, cx| {
-                this.new_file(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &OpenFolder, window, cx| {
-                this.open_folder_prompt(window, cx)
-            }))
+            .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save_active(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &SaveFileAs, window, cx| this.save_as_active(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &NewFile, window, cx| this.new_file(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenFolder, window, cx| this.open_folder_prompt(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if let Some(ix) = this.active {
                     this.request_close(ix, window, cx);
@@ -5183,27 +5266,21 @@ impl Render for ElyCodeApp {
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.set_sidebar(!this.settings.sidebar, cx)
             }))
-            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
-                this.toggle_theme(cx)
-            }))
+            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| this.toggle_theme(cx)))
             .on_action(cx.listener(|this, _: &ToggleGlass, window, cx| {
                 this.set_glass(!this.settings.glass, window, cx)
             }))
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.open_settings(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &QuickOpenPanel, _, cx| {
-                this.open_quick_open(cx)
-            }))
-            .on_action(cx.listener(|this, _: &CommandPalettePanel, _, cx| {
-                this.open_commands(cx)
-            }))
-            .on_action(cx.listener(|this, _: &FindInFile, window, cx| {
-                this.open_find(window, cx, false)
-            }))
-            .on_action(cx.listener(|this, _: &ReplaceInFile, window, cx| {
-                this.open_find(window, cx, true)
-            }))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &QuickOpenPanel, _, cx| this.open_quick_open(cx)))
+            .on_action(cx.listener(|this, _: &CommandPalettePanel, _, cx| this.open_commands(cx)))
+            .on_action(
+                cx.listener(|this, _: &FindInFile, window, cx| this.open_find(window, cx, false)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ReplaceInFile, window, cx| this.open_find(window, cx, true)),
+            )
             .on_action(cx.listener(|this, _: &FindNext, window, cx| {
                 if this.find.as_ref().is_some_and(|find| find.open) {
                     this.find_step(true, cx);
@@ -5218,30 +5295,32 @@ impl Render for ElyCodeApp {
                     this.open_find(window, cx, false);
                 }
             }))
-            .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
-                this.open_goto_prompt(window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &GoToLine, window, cx| this.open_goto_prompt(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &WorkspaceSearch, window, cx| {
                 this.open_workspace_search(window, cx)
             }))
-            .on_action(cx.listener(|this, _: &SymbolOutlinePanel, window, cx| {
-                this.open_outline(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &WorkspaceSymbols, window, cx| {
-                this.open_symbols(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &GoToDefinition, window, cx| {
-                this.go_to_definition(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &Complete, window, cx| {
-                this.request_completion(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &HoverDocs, window, cx| {
-                this.request_hover(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &RestartLsp, window, cx| {
-                this.restart_lsp(window, cx)
-            }))
+            .on_action(
+                cx.listener(|this, _: &SymbolOutlinePanel, window, cx| {
+                    this.open_outline(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &WorkspaceSymbols, window, cx| this.open_symbols(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &GoToDefinition, window, cx| {
+                    this.go_to_definition(window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &Complete, window, cx| this.request_completion(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &HoverDocs, window, cx| this.request_hover(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &RestartLsp, window, cx| this.restart_lsp(window, cx)))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && !matches!(&this.overlay, Overlay::None) {
                     this.overlay = Overlay::None;
@@ -5251,29 +5330,27 @@ impl Render for ElyCodeApp {
                 }
             }))
             .child(
-                FocusScope::new(&self.focus)
-                    .root()
-                    .size_full()
-                    .child(
-                        div()
-                            .relative()
-                            .size_full()
-                            .children(wallpaper)
-                            .child(frame)
-                            .children(overlays),
-                    ),
+                FocusScope::new(&self.focus).root().size_full().child(
+                    div()
+                        .relative()
+                        .size_full()
+                        .children(wallpaper)
+                        .child(frame)
+                        .children(self.cursor_trail_element(cx))
+                        .children(overlays),
+                ),
             )
     }
 }
 
-/// The name at the end of `path`, or the whole path when it has none.
+/// `path` 末尾的名称；若没有名称，则返回完整路径。
 fn folder_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string_lossy().to_string())
 }
 
-/// The language the status bar names for `path`.
+/// 状态栏为 `path` 显示的语言名称。
 fn language_label(path: &Path) -> &'static str {
     if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
         match name {
@@ -5327,9 +5404,30 @@ fn extension_is(path: &Path, wanted: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case(wanted))
 }
 
-/// Colors for text an extension gave no language: none, as prose reads.
+/// 扩展未提供语言的文本所用颜色：无，阅读效果如普通文章。
 fn no_highlights(_: &str, _: &App) -> Vec<(Range<usize>, Highlight)> {
     Vec::new()
+}
+
+/// 把行列与编辑器度量换算成窗口内的近似光标位置。
+fn caret_point(
+    position: (usize, usize),
+    metrics: Metrics,
+    top_line: Option<usize>,
+) -> Option<TrailPoint> {
+    let line_height = f32::from(metrics.line);
+    if line_height <= 0.0 {
+        return None;
+    }
+    let column = position.1.saturating_sub(1) as f32;
+    let line = position.0.saturating_sub(1);
+    let first = top_line.unwrap_or(line);
+    Some(TrailPoint {
+        x: f32::from(metrics.left) + column * f32::from(metrics.advance),
+        y: f32::from(metrics.top) + line.saturating_sub(first) as f32 * line_height,
+        height: line_height,
+        line,
+    })
 }
 
 fn lsp_position(value: Option<&Value>) -> Option<(u32, u32)> {
@@ -5392,10 +5490,7 @@ fn completion_items(result: &Value) -> Vec<CompletionItem> {
         .iter()
         .filter_map(|item| {
             let label = item.get("label")?.as_str()?.to_string();
-            let mut completion = CompletionItem::new(
-                label,
-                completion_kind(item.get("kind")),
-            );
+            let mut completion = CompletionItem::new(label, completion_kind(item.get("kind")));
             if let Some(detail) = item.get("detail").and_then(Value::as_str) {
                 completion = completion.detail(detail.to_string());
             }
@@ -5452,8 +5547,14 @@ fn location_from(value: &Value) -> Option<LspOpen> {
         Value::Array(items) => items.first()?,
         other => other,
     };
-    let uri = value.get("uri")?.as_str()?;
-    let range = value.get("range")?;
+    let uri = value
+        .get("uri")
+        .or_else(|| value.get("targetUri"))?
+        .as_str()?;
+    let range = value
+        .get("range")
+        .or_else(|| value.get("targetSelectionRange"))
+        .or_else(|| value.get("targetRange"))?;
     let (line, character) = lsp_position(range.get("start"))?;
     Some(LspOpen {
         path: lsp::path_from_uri(uri)?,
@@ -5466,7 +5567,10 @@ fn location_from(value: &Value) -> Option<LspOpen> {
 mod tests {
     use std::path::Path;
 
-    use super::{extension_is, language_label};
+    use ely_gpui_component::editor::Metrics;
+    use gpui::px;
+
+    use super::{caret_point, extension_is, language_label};
 
     #[test]
     fn extensions_name_their_languages() {
@@ -5482,5 +5586,22 @@ mod tests {
     fn json_is_recognized_without_case() {
         assert!(extension_is(Path::new("Package.JSON"), "json"));
         assert!(!extension_is(Path::new("notes.txt"), "json"));
+    }
+
+    #[test]
+    fn caret_point_uses_column_line_and_scroll() {
+        let metrics = Metrics {
+            left: px(40.0),
+            top: px(100.0),
+            advance: px(8.0),
+            line: px(16.0),
+            ..Default::default()
+        };
+        let point = caret_point((3, 5), metrics, Some(1)).expect("有行高");
+        assert_eq!(point.x, 72.0);
+        assert_eq!(point.y, 116.0);
+        assert_eq!(point.height, 16.0);
+        assert_eq!(point.line, 2);
+        assert!(caret_point((3, 5), Metrics::default(), Some(0)).is_none());
     }
 }

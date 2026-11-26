@@ -3,10 +3,7 @@
 //! 这里不实现完整的语言服务器，只按行做保守的模式匹配，为符号大纲、跳转到符号
 //! 和“转到定义”提供一个不依赖外部进程的兜底。真正的语义信息仍应由 LSP 提供。
 
-use std::{
-    path::Path,
-    sync::OnceLock,
-};
+use std::{path::Path, sync::OnceLock};
 
 use ely_gpui_component::editor::{Symbol, SymbolKind};
 use regex::Regex;
@@ -46,8 +43,8 @@ fn lang_of(path: &Path) -> Lang {
         "js" | "mjs" | "cjs" | "jsx" | "ts" | "tsx" | "mts" | "cts" => Lang::Script,
         "py" | "pyi" | "pyw" => Lang::Python,
         "go" => Lang::Go,
-        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "cs" | "java" | "kt"
-        | "kts" | "swift" => Lang::CLike,
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "cs" | "java" | "kt" | "kts"
+        | "swift" => Lang::CLike,
         "md" | "markdown" | "mdown" | "mkd" => Lang::Markdown,
         "sh" | "bash" | "zsh" | "fish" | "ps1" => Lang::Shell,
         "toml" | "yaml" | "yml" | "ini" | "cfg" => Lang::Config,
@@ -352,13 +349,7 @@ mod tests {
     fn rust_definitions_keep_their_lines() {
         let text = "pub struct Palette {\n}\n\nimpl Palette {\n    pub fn lookup(&self) {}\n}\n";
         let found = definitions(text, Path::new("palette.rs"));
-        assert_eq!(
-            names(&found),
-            [
-                ("Palette", 0),
-                ("lookup", 4),
-            ]
-        );
+        assert_eq!(names(&found), [("Palette", 0), ("lookup", 4),]);
     }
 
     #[test]
@@ -391,7 +382,10 @@ mod tests {
 
     #[test]
     fn name_lookup_points_at_the_word() {
-        assert_eq!(name_in_line("    pub fn lookup(&self) {}", "lookup"), Some(11..17));
+        assert_eq!(
+            name_in_line("    pub fn lookup(&self) {}", "lookup"),
+            Some(11..17)
+        );
         assert_eq!(name_in_line("nothing here", "lookup"), None);
     }
 
@@ -400,5 +394,19 @@ mod tests {
         assert!(indexable(Path::new("main.rs")));
         assert!(indexable(Path::new("README.md")));
         assert!(!indexable(Path::new("photo.png")));
+    }
+
+    #[test]
+    fn script_and_go_definitions_read() {
+        let script = definitions(
+            "export class App {}\nfunction run() {}\nconst search = () => 1;\n",
+            Path::new("app.ts"),
+        );
+        assert_eq!(names(&script), [("App", 0), ("run", 1), ("search", 2)]);
+        let go = definitions(
+            "package main\nfunc main() {}\ntype User struct{}\n",
+            Path::new("main.go"),
+        );
+        assert_eq!(names(&go), [("main", 1), ("User", 2)]);
     }
 }

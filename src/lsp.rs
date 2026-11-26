@@ -189,12 +189,7 @@ impl Session {
     }
 
     /// 告诉服务器某文档已打开；初始化完成前只排队。
-    pub fn did_open(
-        &mut self,
-        path: &Path,
-        language_id: &str,
-        text: &str,
-    ) -> std::io::Result<()> {
+    pub fn did_open(&mut self, path: &Path, language_id: &str, text: &str) -> std::io::Result<()> {
         if self.docs.contains_key(path) {
             self.docs.insert(
                 path.to_path_buf(),
@@ -269,12 +264,7 @@ impl Session {
         self.events.try_recv().ok()
     }
 
-    fn send_did_open(
-        &mut self,
-        path: &Path,
-        language_id: &str,
-        text: &str,
-    ) -> std::io::Result<()> {
+    fn send_did_open(&mut self, path: &Path, language_id: &str, text: &str) -> std::io::Result<()> {
         let version = self.docs.get(path).map_or(1, |doc| doc.version);
         self.notify(
             "textDocument/didOpen",
@@ -342,18 +332,17 @@ fn read_message(reader: &mut impl BufRead) -> std::io::Result<Value> {
             break;
         }
         if let Some(value) = line.strip_prefix("Content-Length:") {
-            length = Some(
-                value
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|error| std::io::Error::other(format!("Content-Length 无效：{error}")))?,
-            );
+            length =
+                Some(value.trim().parse::<usize>().map_err(|error| {
+                    std::io::Error::other(format!("Content-Length 无效：{error}"))
+                })?);
         }
     }
     let length = length.ok_or_else(|| std::io::Error::other("消息缺少 Content-Length"))?;
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    serde_json::from_slice(&body).map_err(|error| std::io::Error::other(format!("JSON 无效：{error}")))
+    serde_json::from_slice(&body)
+        .map_err(|error| std::io::Error::other(format!("JSON 无效：{error}")))
 }
 
 fn allowed(byte: u8) -> bool {
@@ -493,6 +482,9 @@ mod tests {
     fn a_relative_path_gets_a_third_slash() {
         let uri = path_to_uri(Path::new("src/main.rs"));
         assert_eq!(uri, "file:///src/main.rs");
-        assert_eq!(path_from_uri(&uri).expect("URI 可还原"), PathBuf::from("/src/main.rs"));
+        assert_eq!(
+            path_from_uri(&uri).expect("URI 可还原"),
+            PathBuf::from("/src/main.rs")
+        );
     }
 }

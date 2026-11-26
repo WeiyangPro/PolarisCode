@@ -71,7 +71,9 @@ pub fn search_workspace(
             if text[range.clone()].contains('\n') {
                 continue;
             }
-            let line = starts.partition_point(|start| *start <= range.start).saturating_sub(1);
+            let line = starts
+                .partition_point(|start| *start <= range.start)
+                .saturating_sub(1);
             let line_start = starts[line];
             let line_end = starts.get(line + 1).copied().unwrap_or(text.len());
             let line_text = text[line_start..line_end].trim_end_matches(['\r', '\n']);
@@ -100,7 +102,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("elycode-search-{name}-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("elycode-search-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("创建临时目录");
         path
@@ -148,6 +151,24 @@ mod tests {
         );
         assert_eq!(outcome.hits, 2);
         assert!(outcome.truncated);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn utf8_matches_keep_byte_ranges() {
+        let dir = scratch("utf8");
+        std::fs::write(dir.join("a.txt"), "你好世界\n").expect("写入文件");
+        let outcome = search_workspace(
+            &dir,
+            &["a.txt".to_string()],
+            "世界",
+            FindOptions::default(),
+            10,
+            10,
+        );
+        assert_eq!(outcome.hits, 1);
+        assert_eq!(outcome.files[0].hits[0].ranges[0], 6..12);
+        assert_eq!(outcome.files[0].hits[0].text.as_ref(), "你好世界");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

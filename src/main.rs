@@ -1,4 +1,4 @@
-// A release build on Windows opens no console window.
+// Windows 上的发布构建不会打开控制台窗口。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
@@ -22,13 +22,13 @@ use gpui::{
 use app::{APP_ID, ElyCodeApp, TITLE};
 use settings::ThemeChoice;
 
-/// The windowing backend. Linux asks for Wayland, then X11.
+/// 窗口后端。Linux 上优先请求 Wayland，其次是 X11。
 #[cfg(target_os = "linux")]
 fn application() -> gpui::Application {
     gpui_platform::linux(gpui::WindowingModes::WAYLAND | gpui::WindowingModes::X11)
 }
 
-/// The windowing backend.
+/// 窗口后端。
 #[cfg(not(target_os = "linux"))]
 fn application() -> gpui::Application {
     gpui_platform::application()
@@ -45,14 +45,14 @@ fn main() {
         let text = arg.to_string_lossy();
         if text.as_ref() == "-h" || text.as_ref() == "--help" {
             println!(
-                "ElyCode — a quiet, fast editor for code and text.\n\n\
-                 Usage: elycode [PATH]\n\n\
-                 PATH may be a folder to open, or a file to open inside its folder."
+                "ElyCode — 安静、快速的代码与文本编辑器。\n\n\
+                 用法：elycode [路径]\n\n\
+                 路径可以是文件夹，也可以是文件夹里的某个文件。"
             );
             return;
         }
         if text.as_ref().starts_with('-') {
-            log::warn!("app: unknown flag {text}; ignored");
+            log::warn!("应用：未知参数 {text}，已忽略");
             continue;
         }
         target = Some(PathBuf::from(arg));
@@ -69,7 +69,7 @@ fn main() {
                 let parent = path.parent().map(|parent| parent.to_path_buf());
                 (parent, Some(path))
             } else {
-                log::error!("app: {} is neither a file nor a folder", path.display());
+                log::error!("应用：{} 既不是文件也不是文件夹", path.display());
                 (None, None)
             }
         }
@@ -99,51 +99,49 @@ fn main() {
         WindowBackgroundAppearance::Opaque
     };
 
-    application()
-        .with_assets(Assets)
-        .run(move |cx: &mut App| {
-            ely_gpui_component::init(cx).expect("Ely failed to start");
-            // Ely 内置组件（查找框、命令面板、编辑器输入框等）默认使用简体中文。
-            cx.set_global(ely_gpui_component::i18n::I18n::new("zh-CN"));
-            if let Some(mode) = initial_mode {
-                Theme::set_mode_now(mode, cx);
-            }
-            ElyCodeApp::bind_keys(cx);
-            cx.set_app_identity(APP_ID, TITLE);
+    application().with_assets(Assets).run(move |cx: &mut App| {
+        ely_gpui_component::init(cx).expect("Ely failed to start");
+        // Ely 内置组件（查找框、命令面板、编辑器输入框等）默认使用简体中文。
+        cx.set_global(ely_gpui_component::i18n::I18n::new("zh-CN"));
+        if let Some(mode) = initial_mode {
+            Theme::set_mode_now(mode, cx);
+        }
+        ElyCodeApp::bind_keys(cx);
+        cx.set_app_identity(APP_ID, TITLE);
 
-            let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(860.0), px(560.0))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(TITLE.into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(cx.theme().traffic_light_origin()),
-                }),
-                // Ely's columns draw the controls; Linux must not draw its own.
-                window_decorations: Some(WindowDecorations::Client),
-                window_background: background,
-                ..Default::default()
-            };
-            let opened = cx.open_window(options, |window, cx| {
-                window.set_app_id(APP_ID);
-                cx.new(|cx| ElyCodeApp::new(window, cx, settings, workspace, initial_file))
-            });
-            let window = match opened {
-                Ok(window) => window,
-                Err(error) => {
-                    log::error!("app: ElyCode's window did not open: {error:#}");
-                    std::process::exit(1);
-                }
-            };
-            let _ = window;
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    log::info!("app: no window left; quitting");
-                    cx.quit();
-                }
-            })
-            .detach();
-            cx.activate(true);
+        let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(860.0), px(560.0))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(TITLE.into()),
+                appears_transparent: true,
+                traffic_light_position: Some(cx.theme().traffic_light_origin()),
+            }),
+            // Ely 的栏负责绘制控件；Linux 不应再绘制自己的控件。
+            window_decorations: Some(WindowDecorations::Client),
+            window_background: background,
+            ..Default::default()
+        };
+        let opened = cx.open_window(options, |window, cx| {
+            window.set_app_id(APP_ID);
+            cx.new(|cx| ElyCodeApp::new(window, cx, settings, workspace, initial_file))
         });
+        let window = match opened {
+            Ok(window) => window,
+            Err(error) => {
+                log::error!("应用：ElyCode 窗口未能打开：{error:#}");
+                std::process::exit(1);
+            }
+        };
+        let _ = window;
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                log::info!("应用：没有剩余窗口，退出");
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
 }
