@@ -34,6 +34,35 @@ fn nearest(value: f32, choices: &[f32]) -> f32 {
         .unwrap_or(value)
 }
 
+/// 编辑器启动时进入哪个状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupMode {
+    /// 空白主页；隐藏资源管理器。
+    #[default]
+    Home,
+    /// 上次的工作目录和标签页。
+    LastSession,
+}
+
+/// 最近打开过的目录或文件，只用于快捷入口，不代表磁盘上的任何所有权。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentProject {
+    /// 绝对路径。
+    pub path: String,
+    /// 是目录还是文件。
+    pub is_dir: bool,
+}
+
+/// 上次关闭前的编辑器进度。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditorSession {
+    /// 按标签页顺序保存的文件路径。
+    pub open_files: Vec<String>,
+    /// 最后激活的文件路径。
+    pub active_file: Option<String>,
+}
+
 /// 在多次运行之间保留的所有内容。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -42,6 +71,12 @@ pub struct Settings {
     pub glass: bool,
     /// 资源管理器栏是否打开。
     pub sidebar: bool,
+    /// 启动时打开主页还是上次编辑。
+    pub startup: StartupMode,
+    /// 最近打开的目录和文件，最新的在前。
+    pub recent_projects: Vec<RecentProject>,
+    /// 上次编辑的标签页和活动文件。
+    pub session: EditorSession,
     /// 编辑器代码字号，单位为 px。
     pub editor_font_px: f32,
     /// 界面字号，单位为 px。
@@ -82,6 +117,9 @@ impl Default for Settings {
         Self {
             glass: true,
             sidebar: true,
+            startup: StartupMode::Home,
+            recent_projects: Vec::new(),
+            session: EditorSession::default(),
             editor_font_px: 13.0,
             ui_font_px: 13.0,
             ui_font: None,
@@ -132,6 +170,33 @@ impl Settings {
         self.editor_font_px = nearest(self.editor_font_px, &EDITOR_FONT_SIZES);
         self.ui_font_px = nearest(self.ui_font_px, &UI_FONT_SIZES);
         self.background_opacity = self.background_opacity.clamp(0.2, 1.0);
+        let mut projects = std::collections::HashSet::new();
+        self.recent_projects.retain(|project| {
+            let path = project.path.trim();
+            !path.is_empty() && projects.insert(path.to_string())
+        });
+        for project in &mut self.recent_projects {
+            project.path = project.path.trim().to_string();
+        }
+        self.recent_projects.truncate(50);
+        let mut files = std::collections::HashSet::new();
+        self.session
+            .open_files
+            .retain(|path| !path.trim().is_empty() && files.insert(path.trim().to_string()));
+        self.session.open_files = self
+            .session
+            .open_files
+            .iter()
+            .map(|path| path.trim().to_string())
+            .collect();
+        if self
+            .session
+            .active_file
+            .as_deref()
+            .is_some_and(|active| !self.session.open_files.iter().any(|path| path == active))
+        {
+            self.session.active_file = None;
+        }
         let mut user_ids = std::collections::HashSet::new();
         self.syntax_plugins
             .iter_mut()
@@ -202,7 +267,7 @@ pub fn save(settings: &Settings) {
 
 #[cfg(test)]
 mod tests {
-    use super::Settings;
+    use super::{EditorSession, RecentProject, Settings, StartupMode};
 
     #[test]
     fn defaults_are_a_dark_ely_theme_with_glass_and_no_folder() {
@@ -224,6 +289,9 @@ mod tests {
         assert!(settings.smooth_scroll);
         assert!(settings.last_folder.is_none());
         assert!(settings.recent_files.is_empty());
+        assert_eq!(settings.startup, StartupMode::Home);
+        assert!(settings.recent_projects.is_empty());
+        assert_eq!(settings.session, EditorSession::default());
     }
 
     #[test]
@@ -262,5 +330,39 @@ mod tests {
         let back: Settings = serde_json::from_str(&text).expect("JSON reads");
         assert_eq!(back.editor_font_px, 16.0);
         assert_eq!(back.ui_font_px, 15.0);
+    }
+
+    #[test]
+    fn startup_history_and_session_round_trip_and_dedupe() {
+        let settings = Settings {
+            startup: StartupMode::LastSession,
+            recent_projects: vec![
+                RecentProject {
+                    path: "C:/one".to_string(),
+                    is_dir: true,
+                },
+                RecentProject {
+                    path: "C:/one".to_string(),
+                    is_dir: true,
+                },
+                RecentProject {
+                    path: "C:/file.rs".to_string(),
+                    is_dir: false,
+                },
+            ],
+            session: EditorSession {
+                open_files: vec!["C:/file.rs".to_string(), "C:/file.rs".to_string()],
+                active_file: Some("C:/file.rs".to_string()),
+            },
+            ..Settings::default()
+        };
+        let text = serde_json::to_string(&settings).expect("JSON writes");
+        let mut back: Settings = serde_json::from_str(&text).expect("JSON reads");
+        assert_eq!(back.startup, StartupMode::LastSession);
+        back.normalize();
+        assert_eq!(back.recent_projects.len(), 2);
+        assert_eq!(back.recent_projects[0].path, "C:/one");
+        assert_eq!(back.session.open_files, ["C:/file.rs"]);
+        assert_eq!(back.session.active_file.as_deref(), Some("C:/file.rs"));
     }
 }

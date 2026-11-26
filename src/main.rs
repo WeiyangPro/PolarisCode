@@ -7,6 +7,7 @@ mod git;
 mod lsp;
 mod search;
 mod settings;
+mod sidebar;
 mod symbols;
 mod syntax_plugins;
 mod theme_presets;
@@ -58,29 +59,46 @@ fn main() {
         break;
     }
 
-    let settings = settings::load();
-    let (workspace, initial_file) = match target {
+    let mut settings = settings::load();
+    let explicit = target.is_some();
+    let (workspace, initial_file, restore_session) = match target {
         Some(path) => {
             let path = std::path::absolute(&path).unwrap_or(path);
             if path.is_dir() {
-                (Some(path), None)
+                (Some(path), None, false)
             } else if path.is_file() {
                 let parent = path.parent().map(|parent| parent.to_path_buf());
-                (parent, Some(path))
+                (parent, Some(path), false)
             } else {
                 log::error!("应用：{} 既不是文件也不是文件夹", path.display());
-                (None, None)
+                (None, None, false)
             }
         }
-        None => (
-            settings
-                .last_folder
-                .as_ref()
-                .map(PathBuf::from)
-                .filter(|folder| folder.is_dir()),
-            None,
-        ),
+        None => match settings.startup {
+            settings::StartupMode::Home => {
+                // 主页状态：隐藏资源管理器，直接显示空白主页。
+                settings.sidebar = false;
+                (None, None, false)
+            }
+            settings::StartupMode::LastSession => {
+                // 上次编辑：只按最后目录恢复；目录失效则回退到未打开状态。
+                let last = settings
+                    .last_folder
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .filter(|folder| folder.is_dir());
+                match last {
+                    Some(root) => (Some(root), None, true),
+                    None => (None, None, false),
+                }
+            }
+        },
     };
+    // 只有明确的“主页”启动会隐藏资源管理器；无效目录回退或显式打开都显示它。
+    let home_startup = !explicit && matches!(settings.startup, settings::StartupMode::Home);
+    if !home_startup {
+        settings.sidebar = true;
+    }
     let has_wallpaper = settings
         .background_image
         .as_deref()
@@ -116,7 +134,16 @@ fn main() {
         };
         let opened = cx.open_window(options, |window, cx| {
             window.set_app_id(APP_ID);
-            cx.new(|cx| ElyCodeApp::new(window, cx, settings, workspace, initial_file))
+            cx.new(|cx| {
+                ElyCodeApp::new(
+                    window,
+                    cx,
+                    settings,
+                    workspace,
+                    initial_file,
+                    restore_session,
+                )
+            })
         });
         let window = match opened {
             Ok(window) => window,

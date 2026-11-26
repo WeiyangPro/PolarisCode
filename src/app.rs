@@ -29,7 +29,7 @@ use ely_gpui_component::{
     lists::GitStatus,
     motion,
     navigation::{Command, CommandPalette, EditorTab, EditorTabs, QuickOpen},
-    primitives::{Backdrop, FocusScope, Icon, IconName, Severity, Tooltip, file_icon},
+    primitives::{Backdrop, FocusScope, Icon, IconName, Severity, file_icon},
     settings::{SettingsRow, SettingsSection},
     shell::{
         ColumnShell, ResizeBorder, ShellColumn, StatusBar, StatusBarItem, WindowControls,
@@ -42,18 +42,22 @@ use ely_gpui_component::{
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AppContext as _, Axis, Bounds,
     ClipboardItem, Context, DispatchPhase, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    KeyBinding, MouseButton, ObjectFit, Render, ScrollEvent, ScrollHandle, SharedString,
-    StyleRefinement, Subscription, TitlebarOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowDecorations, WindowId, WindowOptions, actions, canvas, div, img, point,
-    prelude::*, px, relative, size,
+    IntoElement, KeyBinding, MouseButton, ObjectFit, PathPromptOptions, Render, ScrollEvent,
+    ScrollHandle, SharedString, StyleRefinement, Subscription, TitlebarOptions, Window,
+    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowId, WindowOptions, actions,
+    canvas, div, img, point, prelude::*, px, relative, size,
 };
 use serde_json::Value;
 
+use crate::sidebar::{Panel as SidebarPanel, SidebarRail, Utility as SidebarUtility};
 use crate::{
     files::{self, FileTree},
     git::panel::{Acted as GitActed, GitPanel},
     lsp, search, settings,
-    settings::{CODE_BASE_PX, EDITOR_FONT_SIZES, Settings, UI_BASE_PX, UI_FONT_SIZES},
+    settings::{
+        CODE_BASE_PX, EDITOR_FONT_SIZES, EditorSession, RecentProject, Settings, StartupMode,
+        UI_BASE_PX, UI_FONT_SIZES,
+    },
     symbols, syntax_plugins, theme_presets,
 };
 
@@ -130,6 +134,7 @@ enum Overlay {
     CloseTab(usize),
     TreeMenu(TreeMenuUi),
     DeletePath(DeleteTarget),
+    Projects(ProjectMenuUi),
 }
 
 /// 资源管理器右键菜单。
@@ -137,6 +142,11 @@ struct TreeMenuUi {
     path: PathBuf,
     is_dir: bool,
     is_workspace: bool,
+    at: gpui::Point<gpui::Pixels>,
+}
+
+/// 活动栏顶部“最近项目”菜单。
+struct ProjectMenuUi {
     at: gpui::Point<gpui::Pixels>,
 }
 
@@ -242,6 +252,7 @@ enum OverlayKind {
     Rename,
     TreeMenu,
     DeletePath,
+    Projects,
     CloseTab(usize),
 }
 
@@ -489,6 +500,8 @@ pub struct ElyCodeApp {
     focus_root: bool,
     /// 文件操作完成后在下一次有窗口时打开的路径。
     pending_open_path: Option<PathBuf>,
+    /// 打开文件/新建文本前需要先切换的工作区。
+    pending_workspace: Option<PathBuf>,
     cursor_trail: Option<CursorTrail>,
     trail_last: Option<TrailPoint>,
     trail_generation: u64,
@@ -499,6 +512,8 @@ pub struct ElyCodeApp {
     scroll_epoch: Arc<AtomicU64>,
     /// 当前设置栏目。
     settings_page: SettingsPage,
+    /// 活动栏上方当前选中的板块。
+    sidebar_panel: SidebarPanel,
     /// 资源管理器当前是文件还是 Git。
     explorer_tab: ExplorerTab,
     /// 资源管理器里的 Git 面板；工作区变化时重建。
@@ -551,6 +566,7 @@ impl ElyCodeApp {
         mut settings: Settings,
         workspace: Option<PathBuf>,
         initial_file: Option<PathBuf>,
+        restore_session: bool,
     ) -> Self {
         if !theme_presets::valid(&settings.theme, &settings.custom_themes) {
             settings.theme = theme_presets::ELY_DARK.to_string();
@@ -604,6 +620,7 @@ impl ElyCodeApp {
             pending_lsp_open: None,
             focus_root: false,
             pending_open_path: None,
+            pending_workspace: None,
             cursor_trail: None,
             trail_last: None,
             trail_generation: 0,
@@ -611,6 +628,7 @@ impl ElyCodeApp {
             caret_glide_generation: 0,
             scroll_epoch: Arc::new(AtomicU64::new(0)),
             settings_page: SettingsPage::Appearance,
+            sidebar_panel: SidebarPanel::Explorer,
             explorer_tab: ExplorerTab::Files,
             git: None,
             git_root: None,
@@ -639,6 +657,24 @@ impl ElyCodeApp {
         }
         if let Some(file) = initial_file {
             app.open_path(file, window, cx, true, false);
+        }
+        if restore_session {
+            let saved = app.settings.session.clone();
+            for file in saved.open_files {
+                let path = PathBuf::from(file);
+                if path.is_file() {
+                    app.open_path(path, window, cx, true, false);
+                }
+            }
+            if let Some(active) = saved.active_file {
+                if let Some(ix) = app
+                    .docs
+                    .iter()
+                    .position(|doc| doc.path.as_deref() == Some(Path::new(&active)))
+                {
+                    app.activate(ix, window, cx);
+                }
+            }
         }
         app
     }
@@ -719,6 +755,8 @@ impl ElyCodeApp {
             .collect();
         self.tree = Some(FileTree::new(root.clone()));
         self.settings.last_folder = Some(root.to_string_lossy().to_string());
+        self.remember_project(&root, true);
+        self.settings.sidebar = true;
         let name = folder_name(&root);
         self.workspace = Some(root);
         self.git = None;
@@ -783,6 +821,9 @@ impl ElyCodeApp {
                 self.docs[ix].preview = false;
             }
             self.activate(ix, window, cx);
+            self.remember_project(&path, false);
+            self.remember_session();
+            self.persist();
             cx.notify();
             return;
         }
@@ -849,6 +890,8 @@ impl ElyCodeApp {
         let ix = self.docs.len() - 1;
         self.activate(ix, window, cx);
         self.remember_recent(&path);
+        self.remember_project(&path, false);
+        self.remember_session();
         self.persist();
         if !quiet {
             let language = self.docs[ix].language_id.clone();
@@ -1251,6 +1294,7 @@ impl ElyCodeApp {
             Some(active) if active == ix => None,
             other => other,
         };
+        self.remember_session();
         cx.notify();
     }
 
@@ -1323,6 +1367,7 @@ impl ElyCodeApp {
         let to = to.min(self.docs.len());
         self.docs.insert(to, doc);
         self.active = active_id.and_then(|id| self.docs.iter().position(|doc| doc.id == id));
+        self.remember_session();
         cx.notify();
     }
 
@@ -1367,6 +1412,35 @@ impl ElyCodeApp {
         let ix = self.docs.len() - 1;
         self.overlay = Overlay::None;
         self.activate(ix, window, cx);
+        cx.notify();
+    }
+
+    /// 打开或关闭活动栏顶部的“最近项目”菜单。
+    fn toggle_project_menu(&mut self, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        if matches!(self.overlay, Overlay::Projects(_)) {
+            self.dismiss_overlay(cx);
+            return;
+        }
+        self.overlay = Overlay::Projects(ProjectMenuUi { at });
+        self.overlay_window = Some(self.main_window);
+        self.pending_focus = false;
+        cx.notify();
+    }
+
+    /// 只删除历史记录，不删除磁盘上的文件或文件夹。
+    fn remove_project_record(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let text = path.to_string_lossy().to_string();
+        self.settings
+            .recent_projects
+            .retain(|project| project.path != text);
+        self.persist();
+        cx.notify();
+    }
+
+    /// 清空最近项目记录。
+    fn clear_project_records(&mut self, cx: &mut Context<Self>) {
+        self.settings.recent_projects.clear();
+        self.persist();
         cx.notify();
     }
 
@@ -1514,6 +1588,8 @@ impl ElyCodeApp {
         }
         self.retarget_docs(&path, &target, was_dir, cx);
         self.retarget_recent(&path, &target);
+        self.retarget_projects(&path, &target);
+        self.remember_session();
         self.refresh_index();
         self.refresh_git(cx);
         self.persist();
@@ -1615,6 +1691,20 @@ impl ElyCodeApp {
             .retain(|recent| seen.insert(recent.clone()));
     }
 
+    /// 重命名后更新最近项目记录里的前缀。
+    fn retarget_projects(&mut self, old: &Path, new: &Path) {
+        for project in &mut self.settings.recent_projects {
+            let path = PathBuf::from(&project.path);
+            if path.starts_with(old) {
+                project.path = remap_path(&path, old, new).to_string_lossy().to_string();
+            }
+        }
+        let mut seen = HashSet::new();
+        self.settings
+            .recent_projects
+            .retain(|project| seen.insert(project.path.clone()));
+    }
+
     /// 把条目送入系统回收站；阻塞的 Shell 调用放在后台线程。
     fn delete_path(&mut self, target: DeleteTarget, cx: &mut Context<Self>) {
         if target.path == self.workspace.clone().unwrap_or_default() {
@@ -1694,6 +1784,7 @@ impl ElyCodeApp {
         self.caret_glide_generation += 1;
         let focus = self.docs[ix].editor.read(cx).focus_handle(cx);
         window.focus(&focus, cx);
+        self.remember_session();
     }
 
     fn select_doc(&mut self, id: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
@@ -1766,6 +1857,7 @@ impl ElyCodeApp {
             }
         }
         self.overlay = Overlay::None;
+        self.remember_session();
         cx.notify();
     }
 
@@ -1919,6 +2011,8 @@ impl ElyCodeApp {
         self.lsp_open_document(&path, language_id.as_ref(), &lsp_text, cx);
         self.refresh_index();
         self.remember_recent(&path);
+        self.remember_project(&path, false);
+        self.remember_session();
         self.persist();
         self.project_symbols = None;
         self.refresh_git(cx);
@@ -1965,6 +2059,103 @@ impl ElyCodeApp {
             .or_else(|| self.settings.last_folder.clone())
             .unwrap_or_default();
         self.open_prompt(PromptKind::OpenFolder, initial, "文件夹路径", window, cx);
+    }
+
+    /// 用系统对话框选择一个文件，并切换到它所在的目录后打开。
+    fn choose_file(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("打开文件".into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.pending_workspace = path.parent().map(Path::to_path_buf);
+                        this.pending_open_path = Some(path);
+                        this.settings.sidebar = true;
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_notice(format!("无法打开文件选择器：{error}"), true, cx);
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    /// 用系统对话框选择文件夹。
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("打开文件夹".into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |this, cx| this.load_workspace(path, false, cx));
+                }
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_notice(format!("无法打开文件夹选择器：{error}"), true, cx);
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    /// 用系统“另存为”对话框创建一个文本文件，创建后打开并加入最近项目。
+    fn create_text_file(&mut self, cx: &mut Context<Self>) {
+        let directory = self
+            .workspace
+            .clone()
+            .or_else(|| {
+                self.settings
+                    .last_folder
+                    .as_ref()
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_dir())
+            })
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let receiver = cx.prompt_for_new_path(&directory, Some("未命名.txt"));
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(path))) => {
+                let result = if path.exists() {
+                    Ok(())
+                } else {
+                    std::fs::write(&path, "").map_err(|error| error.to_string())
+                };
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(()) => {
+                        this.pending_workspace = path.parent().map(Path::to_path_buf);
+                        this.pending_open_path = Some(path);
+                        this.settings.sidebar = true;
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.set_notice(format!("无法创建 {}：{error}", path.display()), true, cx)
+                    }
+                });
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_notice(format!("无法打开保存对话框：{error}"), true, cx);
+                });
+            }
+            _ => {}
+        })
+        .detach();
     }
 
     fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) {
@@ -2094,6 +2285,41 @@ impl ElyCodeApp {
         self.settings.recent_files.retain(|recent| recent != &text);
         self.settings.recent_files.insert(0, text);
         self.settings.recent_files.truncate(20);
+    }
+
+    /// 记录打开过的目录/文件，供侧边栏“最近项目”使用；只改记录，不碰磁盘。
+    fn remember_project(&mut self, path: &Path, is_dir: bool) {
+        let text = path.to_string_lossy().to_string();
+        self.settings
+            .recent_projects
+            .retain(|project| project.path != text);
+        self.settings
+            .recent_projects
+            .insert(0, RecentProject { path: text, is_dir });
+        self.settings.recent_projects.truncate(50);
+    }
+
+    /// 保存当前标签页顺序与活动文件，供“上次编辑”启动模式恢复。
+    fn remember_session(&mut self) {
+        let open_files: Vec<String> = self
+            .docs
+            .iter()
+            .filter_map(|doc| doc.path.as_ref())
+            .map(|path| path.to_string_lossy().to_string())
+            .collect();
+        let active_file = self
+            .active
+            .and_then(|ix| self.docs.get(ix))
+            .and_then(|doc| doc.path.as_ref())
+            .map(|path| path.to_string_lossy().to_string());
+        let session = EditorSession {
+            open_files,
+            active_file,
+        };
+        if self.settings.session != session {
+            self.settings.session = session;
+            self.persist();
+        }
     }
 
     fn quick_paths(&self) -> Vec<SharedString> {
@@ -4308,6 +4534,7 @@ impl ElyCodeApp {
             }),
             Overlay::TreeMenu(_) => Some(OverlayKind::TreeMenu),
             Overlay::DeletePath(_) => Some(OverlayKind::DeletePath),
+            Overlay::Projects(_) => Some(OverlayKind::Projects),
             Overlay::CloseTab(ix) => Some(OverlayKind::CloseTab(*ix)),
         }
     }
@@ -4405,12 +4632,6 @@ impl ElyCodeApp {
                 let _ = this.update(cx, |this, cx| this.open_commands(cx));
             })
         };
-        let settings = {
-            let this = this.clone();
-            button("title-settings", IconName::Settings, "设置").on_click(move |_, window, cx| {
-                let _ = this.update(cx, |this, cx| this.open_settings(window, cx));
-            })
-        };
 
         let brand = div()
             .flex()
@@ -4463,7 +4684,6 @@ impl ElyCodeApp {
             .occlude()
             .child(quick_open)
             .child(commands)
-            .child(settings)
             .children((!cfg!(target_os = "macos")).then(|| WindowControls::new("window-controls")));
 
         let background = if translucent { colors.glass } else { colors.bg };
@@ -4540,192 +4760,73 @@ impl ElyCodeApp {
             .into_any_element()
     }
 
-    /// 左侧固定活动栏的一个图标按钮。
-    fn activity_item(
-        &self,
-        id: &'static str,
-        icon: IconName,
-        active: bool,
-        label: &'static str,
-        cx: &App,
-        on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> AnyElement {
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
-        let ink = if active {
-            colors.accent
-        } else {
-            colors.fg_muted
-        };
-        div()
-            .id(id)
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .w(px(40.0))
-            .h(px(40.0))
-            .rounded(theme.radius(Radius::Md))
-            .when(active, |item| item.bg(colors.active))
-            .when(!active, |item| item.hover(|style| style.bg(colors.hover)))
-            .cursor_pointer()
-            .aria_label(label)
-            .tooltip(Tooltip::text(label))
-            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-            .on_click(on_click)
-            .child(Icon::new(icon).size(IconSize::Md).color(ink))
-            .when(active, |item| {
-                item.child(
-                    div()
-                        .absolute()
-                        .left(px(-4.0))
-                        .top(px(10.0))
-                        .h(px(20.0))
-                        .w(px(2.0))
-                        .rounded_full()
-                        .bg(colors.accent),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// 左侧固定活动栏：资源管理器、搜索、Git、语法插件和设置。
-    fn activity_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
+    /// 左侧固定活动栏：上方是板块切换，下方是应用功能入口。
+    fn activity_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
         let background = if self.translucent() {
             colors.glass
         } else {
             colors.bg
         };
-        let this = cx.entity();
-        let explorer_active = self.settings.sidebar && self.explorer_tab == ExplorerTab::Files;
-        let git_active = self.settings.sidebar && self.explorer_tab == ExplorerTab::Git;
-
-        let explorer = {
-            let this = this.clone();
-            self.activity_item(
-                "activity-explorer",
-                IconName::FileText,
-                explorer_active,
-                "资源管理器",
-                cx,
-                move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.settings.sidebar && this.explorer_tab == ExplorerTab::Files {
-                            this.set_sidebar(false, cx);
-                        } else {
-                            this.explorer_tab = ExplorerTab::Files;
-                            this.set_sidebar(true, cx);
-                        }
-                    });
-                },
-            )
-        };
-        let search = {
-            let this = this.clone();
-            self.activity_item(
-                "activity-search",
-                IconName::Search,
-                false,
-                "搜索",
-                cx,
-                move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.open_workspace_search(window, cx);
-                    });
-                },
-            )
-        };
-        let git = {
-            let this = this.clone();
-            self.activity_item(
-                "activity-git",
-                IconName::GitBranch,
-                git_active,
-                "源代码管理",
-                cx,
-                move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.explorer_tab = ExplorerTab::Git;
-                        this.settings.sidebar = true;
-                        this.persist();
-                        this.refresh_git(cx);
-                        cx.notify();
-                    });
-                },
-            )
-        };
+        let project_active = matches!(self.overlay, Overlay::Projects(_));
         let plugins_active = self.syntax_window.is_some_and(|handle| {
             cx.windows()
                 .iter()
                 .any(|window| window.window_id() == handle.window_id())
         });
-        let plugins = {
-            let this = this.clone();
-            self.activity_item(
-                "activity-plugins",
-                IconName::Puzzle,
-                plugins_active,
-                "语法插件",
-                cx,
-                move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| {
+        let settings_active = self.settings_window.is_some_and(|handle| {
+            cx.windows()
+                .iter()
+                .any(|window| window.window_id() == handle.window_id())
+        });
+        let project = {
+            let this = cx.entity();
+            move |at: gpui::Point<gpui::Pixels>, _: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| this.toggle_project_menu(at, cx));
+            }
+        };
+        let panels = {
+            let this = cx.entity();
+            move |panel: SidebarPanel, _: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.settings.sidebar && this.sidebar_panel == panel {
+                        this.set_sidebar(false, cx);
+                    } else {
+                        this.sidebar_panel = panel;
+                        this.settings.sidebar = true;
+                        this.persist();
+                        cx.notify();
+                    }
+                });
+            }
+        };
+        let utilities = {
+            let this = cx.entity();
+            move |utility: SidebarUtility, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| match utility {
+                    SidebarUtility::Plugins => {
                         this.open_syntax_window(this.plugin_tab, cx);
-                    });
-                },
-            )
+                    }
+                    SidebarUtility::Settings => this.open_settings(window, cx),
+                });
+            }
         };
-        let settings = {
-            let this = this.clone();
-            self.activity_item(
-                "activity-settings",
-                IconName::Settings,
-                false,
-                "设置",
-                cx,
-                move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.open_settings(window, cx));
-                },
-            )
-        };
-        let _ = window;
-        div()
-            .flex_none()
-            .w(px(48.0))
-            .h_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_1()
-            .py_2()
-            .border_r_1()
-            .border_color(colors.border)
-            .bg(background)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .w(px(40.0))
-                    .h(px(40.0))
-                    .mb_2()
-                    .child(
-                        Icon::new(IconName::Code)
-                            .size(IconSize::Md)
-                            .color(colors.accent),
-                    ),
-            )
-            .child(explorer)
-            .child(search)
-            .child(git)
-            .child(div().flex_1())
-            .child(plugins)
-            .child(settings)
-            .into_any_element()
+        SidebarRail::new(
+            self.sidebar_panel,
+            self.settings.sidebar,
+            background,
+            project,
+            panels,
+            utilities,
+        )
+        .project_active(project_active)
+        .utility_active(move |utility| match utility {
+            SidebarUtility::Plugins => plugins_active,
+            SidebarUtility::Settings => settings_active,
+        })
+        .into_any_element()
     }
 
-    /// 让 Git 面板重新读取仓库；Git 面板尚未接入时只刷新资源管理器。
     /// 确保 Git 面板与当前工作区匹配；第一次在资源管理器出现时创建。
     fn ensure_git(
         &mut self,
@@ -4822,7 +4923,120 @@ impl ElyCodeApp {
             .into_any_element()
     }
 
+    /// 未打开项目时的资源管理器引导页。
+    fn explorer_empty(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let text_xs = cx.theme().text_size(TextSize::Xs);
+        let text_sm = cx.theme().text_size(TextSize::Sm);
+        let radius = cx.theme().radius(Radius::Md);
+        let this = cx.entity();
+        let hover = colors.hover;
+        let action = |icon: IconName, label: &'static str, primary: bool| {
+            let this = this.clone();
+            div()
+                .id(SharedString::from(format!("explorer-empty-{label}")))
+                .flex()
+                .items_center()
+                .gap_2()
+                .w_full()
+                .h(px(38.0))
+                .px_3()
+                .rounded(radius)
+                .border_1()
+                .border_color(if primary {
+                    colors.accent.opacity(0.55)
+                } else {
+                    colors.border
+                })
+                .bg(if primary {
+                    colors.accent.opacity(0.12)
+                } else {
+                    colors.surface
+                })
+                .text_size(text_sm)
+                .text_color(if primary { colors.accent } else { colors.fg })
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| match label {
+                        "打开文件" => this.choose_file(cx),
+                        "打开文件夹" => this.choose_folder(cx),
+                        _ => this.create_text_file(cx),
+                    });
+                })
+                .child(Icon::new(icon).size(IconSize::Sm).color(if primary {
+                    colors.accent
+                } else {
+                    colors.fg_muted
+                }))
+                .child(label)
+                .into_any_element()
+        };
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .h(cx.theme().control_height(ControlSize::Lg))
+            .px_2()
+            .text_size(text_xs)
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(colors.fg_subtle)
+            .child("资源管理器");
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .h_full()
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap_2()
+                    .px_3()
+                    .pb_6()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .pb_2()
+                            .child(
+                                div()
+                                    .text_size(text_sm)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("未打开项目"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(text_xs)
+                                    .text_color(colors.fg_subtle)
+                                    .child("打开文件、文件夹，或创建一个新的文本文件。"),
+                            ),
+                    )
+                    .child(action(IconName::FileText, "打开文件", true))
+                    .child(action(IconName::FolderOpen, "打开文件夹", true))
+                    .child(action(IconName::FilePlus, "创建文本文件", false))
+                    .child(
+                        div()
+                            .pt_2()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_subtle)
+                            .child("也可以从左上角的最近项目入口切换。"),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.workspace.is_none() {
+            return self.explorer_empty(cx);
+        }
         let colors = cx.theme().colors.clone();
         let control_height = cx.theme().control_height(ControlSize::Lg);
         let text_xs = cx.theme().text_size(TextSize::Xs);
@@ -5619,6 +5833,7 @@ impl ElyCodeApp {
             | OverlayKind::Rename => self.prompt_overlay(cx),
             OverlayKind::TreeMenu => self.tree_menu_overlay(window, cx),
             OverlayKind::DeletePath => self.delete_path_overlay(cx),
+            OverlayKind::Projects => self.project_menu_overlay(window, cx),
             OverlayKind::CloseTab(ix) => self.close_tab_overlay(ix, cx),
         };
         Some(
@@ -6753,6 +6968,44 @@ impl ElyCodeApp {
                     let _ = this.update(cx, |this, cx| this.set_lsp_enabled(on, cx));
                 })
         };
+        let session_count = self.settings.session.open_files.len();
+        let startup = {
+            let this = this.clone();
+            let selected = match self.settings.startup {
+                StartupMode::Home => "home",
+                StartupMode::LastSession => "last_session",
+            };
+            SegmentedControl::new("settings-startup", selected)
+                .segment("home", "主页", None)
+                .segment("last_session", "上次编辑", None)
+                .size(ControlSize::Sm)
+                .on_change(move |key, _, cx| {
+                    let mode = if key.as_ref() == "last_session" {
+                        StartupMode::LastSession
+                    } else {
+                        StartupMode::Home
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.settings.startup = mode;
+                        this.persist();
+                        cx.notify();
+                    });
+                })
+        };
+        let startup_section = SettingsSection::new("启动与进度")
+            .description("“上次编辑”会保存并还原文件标签页；未命名标签的未保存内容不会写入配置。")
+            .row(
+                SettingsRow::new("启动时打开")
+                    .description(match self.settings.startup {
+                        StartupMode::Home => {
+                            "启动后隐藏资源管理器，显示没有标签的主页。".to_string()
+                        }
+                        StartupMode::LastSession => format!(
+                            "打开上次的工作目录并还原标签页；当前记录了 {session_count} 个文件。目录无效时回退到未打开状态。"
+                        ),
+                    })
+                    .control(div().w(px(260.0)).child(startup)),
+            );
         let fonts = SettingsSection::new("字体")
             .row(
                 SettingsRow::new("界面字体")
@@ -6824,6 +7077,7 @@ impl ElyCodeApp {
             .flex()
             .flex_col()
             .gap_6()
+            .child(startup_section)
             .child(fonts)
             .child(cursor)
             .child(scrolling)
@@ -7466,6 +7720,270 @@ impl ElyCodeApp {
             .into_any_element()
     }
 
+    /// 活动栏顶部的最近项目菜单。
+    fn project_menu_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let at = match &self.overlay {
+            Overlay::Projects(menu) => menu.at,
+            _ => return div().into_any_element(),
+        };
+        let colors = cx.theme().colors.clone();
+        let text_xs = cx.theme().text_size(TextSize::Xs);
+        let text_sm = cx.theme().text_size(TextSize::Sm);
+        let radius = cx.theme().radius(Radius::Lg);
+        let shadow = cx.theme().elevation(Elevation::Modal);
+        let viewport = window.viewport_size();
+        let width = px(360.0);
+        let max_height = px(480.0);
+        let left = px(56.0);
+        let top = (at.y - px(18.0))
+            .max(px(8.0))
+            .min((viewport.height - max_height - px(8.0)).max(px(8.0)));
+        let projects = self.settings.recent_projects.clone();
+        let this = cx.entity();
+        let mut rows = Vec::new();
+        for project in projects {
+            let path = PathBuf::from(&project.path);
+            let is_dir = project.is_dir;
+            let available = if is_dir {
+                path.is_dir()
+            } else {
+                path.is_file()
+            };
+            let name = if is_dir {
+                folder_name(&path)
+            } else {
+                path.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| project.path.clone())
+            };
+            let open_this = this.clone();
+            let open_path = path.clone();
+            let row_this = this.clone();
+            let delete_path = path.clone();
+            let open = move |_: &gpui::ClickEvent, window: &mut Window, cx: &mut App| {
+                let open_path = open_path.clone();
+                let _ = open_this.update(cx, |this, cx| {
+                    this.dismiss_overlay(cx);
+                    if is_dir {
+                        if open_path.is_dir() {
+                            this.load_workspace(open_path.clone(), false, cx);
+                        } else {
+                            this.remove_project_record(&open_path, cx);
+                            this.set_notice("目录不存在，已从最近项目移除", true, cx);
+                        }
+                    } else if open_path.is_file() {
+                        if let Some(parent) = open_path.parent() {
+                            this.load_workspace(parent.to_path_buf(), true, cx);
+                        }
+                        this.open_path(open_path.clone(), window, cx, false, false);
+                    } else {
+                        this.remove_project_record(&open_path, cx);
+                        this.set_notice("文件不存在，已从最近项目移除", true, cx);
+                    }
+                });
+            };
+            let delete = IconButton::new(
+                SharedString::from(format!("project-delete-{}", project.path)),
+                IconName::X,
+            )
+            .size(ControlSize::Sm)
+            .variant(ButtonVariant::Ghost)
+            .tooltip("删除记录")
+            .on_click(move |_, _, cx| {
+                let delete_path = delete_path.clone();
+                let _ = row_this.update(cx, |this, cx| {
+                    this.remove_project_record(&delete_path, cx);
+                });
+            });
+            let ink = if available {
+                colors.fg_muted
+            } else {
+                colors.fg_disabled
+            };
+            let main = div()
+                .id(SharedString::from(format!("project-open-{}", project.path)))
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(open)
+                .child(if is_dir {
+                    Icon::new(IconName::FolderOpen)
+                        .size(IconSize::Sm)
+                        .color(ink)
+                } else {
+                    Icon::new(IconName::FileText).size(IconSize::Sm).color(ink)
+                })
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap_0p5()
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(text_sm)
+                                .text_color(if available {
+                                    colors.fg
+                                } else {
+                                    colors.fg_disabled
+                                })
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(text_xs)
+                                .text_color(colors.fg_subtle)
+                                .child(project.path.clone()),
+                        ),
+                );
+            rows.push(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(radius)
+                    .px_1()
+                    .hover(|row| row.bg(colors.hover))
+                    .child(main)
+                    .child(delete)
+                    .into_any_element(),
+            );
+        }
+        let clear = (!self.settings.recent_projects.is_empty()).then(|| {
+            let this = this.clone();
+            Button::new("project-clear-all", "清除全部")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.clear_project_records(cx));
+                })
+        });
+        let empty = rows.is_empty().then(|| {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .py_10()
+                .text_size(text_sm)
+                .text_color(colors.fg_subtle)
+                .child(Icon::new(IconName::Menu).size(IconSize::Lg))
+                .child("还没有打开过的目录或文件")
+                .into_any_element()
+        });
+        let open_file = {
+            let this = this.clone();
+            Button::new("projects-open-file", "打开文件…")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.dismiss_overlay(cx);
+                        this.choose_file(cx);
+                    });
+                })
+        };
+        let open_folder = {
+            let this = this.clone();
+            Button::new("projects-open-folder", "打开文件夹…")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.dismiss_overlay(cx);
+                        this.choose_folder(cx);
+                    });
+                })
+        };
+        let card = div()
+            .id("projects-menu-card")
+            .absolute()
+            .left(left)
+            .top(top)
+            .w(width)
+            .max_h(max_height)
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_color(colors.fg)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .text_size(text_sm)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("最近项目"),
+                    )
+                    .children(clear),
+            )
+            .child(
+                div()
+                    .id("projects-menu-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_1()
+                    .children(rows)
+                    .children(empty),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .child(open_file)
+                    .child(open_folder),
+            );
+        let close = cx.entity();
+        let close_right = close.clone();
+        div()
+            .id("projects-menu-layer")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.prevent_default();
+                let _ = close.update(cx, |this, cx| this.dismiss_overlay(cx));
+            })
+            .on_mouse_down(MouseButton::Right, move |_, window, cx| {
+                window.prevent_default();
+                let _ = close_right.update(cx, |this, cx| this.dismiss_overlay(cx));
+            })
+            .child(card)
+            .into_any_element()
+    }
+
     /// 删除前确认，说明会进入回收站。
     fn delete_path_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let target = match &self.overlay {
@@ -7715,6 +8233,9 @@ impl Render for ElyCodeApp {
         }
         if let Some(location) = self.pending_lsp_open.take() {
             self.open_lsp_location(location, window, cx);
+        }
+        if let Some(root) = self.pending_workspace.take() {
+            self.load_workspace(root, true, cx);
         }
         if let Some(path) = self.pending_open_path.take() {
             self.open_path(path, window, cx, false, false);
