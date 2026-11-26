@@ -19,6 +19,10 @@ pub const EDITOR_FONT_SIZES: [f32; 10] =
 pub const UI_BASE_PX: f32 = 13.0;
 /// Ely 编辑器的代码基准字号（`TextSize::Sm`）。
 pub const CODE_BASE_PX: f32 = 12.0;
+/// 资源管理器最小宽度，单位 px。
+pub const EXPLORER_MIN_PX: f32 = 180.0;
+/// 资源管理器最大宽度，单位 px。
+pub const EXPLORER_MAX_PX: f32 = 640.0;
 
 /// 取离 `value` 最近的档位，避免手改设置后下拉框没有选中项。
 fn nearest(value: f32, choices: &[f32]) -> f32 {
@@ -63,6 +67,8 @@ pub struct Settings {
     pub glass: bool,
     /// 资源管理器栏是否打开。
     pub sidebar: bool,
+    /// 资源管理器宽度，单位 px；可通过拖拽右边缘调整。
+    pub explorer_width_px: f32,
     /// 最近打开的目录和文件，最新的在前。
     pub recent_projects: Vec<RecentProject>,
     /// 最后一次打开的工作环境：目录，或独立的文件。
@@ -109,6 +115,7 @@ impl Default for Settings {
         Self {
             glass: true,
             sidebar: true,
+            explorer_width_px: 240.0,
             recent_projects: Vec::new(),
             last_project: None,
             session: EditorSession::default(),
@@ -162,6 +169,9 @@ impl Settings {
         self.editor_font_px = nearest(self.editor_font_px, &EDITOR_FONT_SIZES);
         self.ui_font_px = nearest(self.ui_font_px, &UI_FONT_SIZES);
         self.background_opacity = self.background_opacity.clamp(0.2, 1.0);
+        self.explorer_width_px = self
+            .explorer_width_px
+            .clamp(EXPLORER_MIN_PX, EXPLORER_MAX_PX);
         let mut projects = std::collections::HashSet::new();
         for project in &mut self.recent_projects {
             project.path = project.path.trim().to_string();
@@ -265,13 +275,14 @@ pub fn save(settings: &Settings) {
 
 #[cfg(test)]
 mod tests {
-    use super::{EditorSession, RecentProject, Settings};
+    use super::{EXPLORER_MAX_PX, EditorSession, RecentProject, Settings};
 
     #[test]
     fn defaults_are_a_dark_ely_theme_with_glass_and_no_folder() {
         let settings = Settings::default();
         assert!(settings.glass);
         assert!(settings.sidebar);
+        assert!((settings.explorer_width_px - 240.0).abs() < f32::EPSILON);
         assert!((settings.editor_font_px - 13.0).abs() < f32::EPSILON);
         assert!((settings.ui_font_px - 13.0).abs() < f32::EPSILON);
         assert!((settings.background_opacity - 0.88).abs() < f32::EPSILON);
@@ -308,6 +319,7 @@ mod tests {
             editor_font_px: 99.0,
             ui_font_px: 0.1,
             background_opacity: -1.0,
+            explorer_width_px: 9999.0,
             ..Settings::default()
         };
         settings.normalize();
@@ -315,6 +327,7 @@ mod tests {
         assert!((settings.editor_font_px - 24.0).abs() < f32::EPSILON);
         assert!((settings.ui_font_px - 12.0).abs() < f32::EPSILON);
         assert!((settings.background_opacity - 0.2).abs() < f32::EPSILON);
+        assert!((settings.explorer_width_px - EXPLORER_MAX_PX).abs() < f32::EPSILON);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use ely_gpui_component::{
         ColorPicker, ColorSwatch, FontPicker, Input, InputEvent, RadioCard, Slider, Switch,
         TextInput,
     },
-    layout::{Scrollbar, SimpleGrid},
+    layout::{Scrollbar, SimpleGrid, resize_handle},
     lists::GitStatus,
     motion,
     navigation::{Command, CommandPalette, EditorTab, EditorTabs, QuickOpen},
@@ -41,11 +41,12 @@ use ely_gpui_component::{
 };
 use gpui::{
     Animation, AnimationExt, AnyElement, AnyWindowHandle, App, AppContext as _, Axis, Bounds,
-    ClipboardItem, Context, DispatchPhase, Entity, FocusHandle, Focusable, FontWeight, Hsla,
-    IntoElement, KeyBinding, MouseButton, ObjectFit, PathPromptOptions, Render, ScrollEvent,
-    ScrollHandle, SharedString, StyleRefinement, Subscription, TitlebarOptions, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowId, WindowOptions, actions,
-    canvas, div, img, point, prelude::*, px, relative, size,
+    ClipboardItem, Context, DispatchPhase, DragMoveEvent, EmptyView, Entity, FocusHandle,
+    Focusable, FontWeight, Hsla, IntoElement, KeyBinding, MouseButton, MouseDownEvent, ObjectFit,
+    PathPromptOptions, Render, ScrollEvent, ScrollHandle, SharedString, StyleRefinement,
+    Subscription, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowDecorations, WindowId, WindowOptions, actions, canvas, div, img, point, prelude::*, px,
+    relative, size,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use serde_json::Value;
@@ -56,8 +57,8 @@ use crate::{
     git::panel::{Acted as GitActed, GitPanel},
     lsp, search, settings,
     settings::{
-        CODE_BASE_PX, EDITOR_FONT_SIZES, EditorSession, RecentProject, Settings, UI_BASE_PX,
-        UI_FONT_SIZES,
+        CODE_BASE_PX, EDITOR_FONT_SIZES, EXPLORER_MAX_PX, EXPLORER_MIN_PX, EditorSession,
+        RecentProject, Settings, UI_BASE_PX, UI_FONT_SIZES,
     },
     symbols, syntax_plugins, theme_presets,
 };
@@ -81,6 +82,10 @@ impl gpui::Global for SettingsWindowMarker {}
 struct SyntaxWindowMarker(WindowId);
 
 impl gpui::Global for SyntaxWindowMarker {}
+
+/// 拖拽资源管理器右边缘时携带的拖拽类型；不绘制拖拽浮层。
+#[derive(Clone, Copy)]
+struct ExplorerResizeDrag;
 
 /// 编辑器自身快捷键所处的按键上下文。
 const CONTEXT: &str = "ElyCode";
@@ -517,6 +522,8 @@ pub struct ElyCodeApp {
     settings_page: SettingsPage,
     /// 活动栏上方当前选中的板块。
     sidebar_panel: SidebarPanel,
+    /// 拖拽资源管理器右边缘时的起点：鼠标 x 坐标与当时的宽度（px）。
+    explorer_drag_start: Option<(f32, f32)>,
     /// 资源管理器当前是文件还是 Git。
     explorer_tab: ExplorerTab,
     /// 资源管理器里的 Git 面板；工作区变化时重建。
@@ -632,6 +639,7 @@ impl ElyCodeApp {
             scroll_epoch: Arc::new(AtomicU64::new(0)),
             settings_page: SettingsPage::Appearance,
             sidebar_panel: SidebarPanel::Explorer,
+            explorer_drag_start: None,
             explorer_tab: ExplorerTab::Files,
             git: None,
             git_root: None,
@@ -2632,6 +2640,46 @@ impl ElyCodeApp {
         }
         self.persist();
         cx.notify();
+    }
+
+    /// 资源管理器右边缘的拖拽分隔条，类似 VSCode 的侧栏 sash。
+    fn explorer_resizer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity();
+        resize_handle("explorer-resizer", Axis::Horizontal, cx)
+            .justify_start()
+            .w(px(6.0))
+            .aria_label("调整资源管理器宽度")
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                move |event: &MouseDownEvent, window, cx| {
+                    window.prevent_default();
+                    let _ = this.update(cx, |this, cx| {
+                        this.explorer_drag_start =
+                            Some((f32::from(event.position.x), this.settings.explorer_width_px));
+                        cx.stop_propagation();
+                    });
+                },
+            )
+            .on_drag(ExplorerResizeDrag, |_, _, _, cx| cx.new(|_| EmptyView))
+            .into_any_element()
+    }
+
+    /// 拖拽期间只更新内存宽度，避免鼠标移动频繁写设置文件。
+    fn set_explorer_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let width = width.clamp(EXPLORER_MIN_PX, EXPLORER_MAX_PX);
+        if (width - self.settings.explorer_width_px).abs() > f32::EPSILON {
+            self.settings.explorer_width_px = width;
+            cx.notify();
+        }
+    }
+
+    /// 鼠标释放后清除拖拽起点，并把最终宽度写入设置。
+    fn finish_explorer_resize(&mut self, cx: &mut Context<Self>) {
+        if self.explorer_drag_start.take().is_some() {
+            self.persist();
+            cx.notify();
+        }
     }
 
     /// 打开或关闭语言服务器；关闭时清掉诊断并结束进程。
@@ -5014,8 +5062,8 @@ impl ElyCodeApp {
             (width.generation, width.changed)
         };
         let colors = cx.theme().colors.clone();
-        let wide = cx.theme().sidebar_width(false);
-        let narrow = gpui::Rems::ZERO;
+        let wide = px(self.settings.explorer_width_px);
+        let narrow = px(0.0);
         let duration = motion::duration(motion::BASE, cx);
         let background = if self.translucent() {
             colors.glass
@@ -5034,12 +5082,7 @@ impl ElyCodeApp {
             .flex_none()
             .h_full()
             .overflow_hidden()
-            .when(!collapsed, |column| {
-                column
-                    .border_r_1()
-                    .border_color(colors.border)
-                    .bg(background)
-            })
+            .when(!collapsed, |column| column.bg(background))
             .child(body);
         if generation == 0 || changed.elapsed() >= duration {
             return column
@@ -8527,20 +8570,48 @@ impl Render for ElyCodeApp {
         if translucent {
             frame = frame.glass();
         }
+        let activity = self.activity_bar(window, cx);
+        let sidebar = self.sidebar(window, cx);
+        let editor = self.editor_area(cx);
+        let sidebar_open = self.settings.sidebar;
+        let resizer = sidebar_open.then(|| self.explorer_resizer(cx));
+        let workspace = div()
+            .id("workspace-body")
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .on_drag_move(cx.listener(
+                |this, event: &DragMoveEvent<ExplorerResizeDrag>, _window, cx| {
+                    let Some((start_x, start_width)) = this.explorer_drag_start else {
+                        return;
+                    };
+                    let width = start_width + f32::from(event.event.position.x) - start_x;
+                    this.set_explorer_width(width, cx);
+                },
+            ))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    this.finish_explorer_resize(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    this.finish_explorer_resize(cx);
+                }),
+            )
+            .child(activity)
+            .child(sidebar)
+            .children(resizer)
+            .child(editor);
         let content = div()
             .size_full()
             .flex()
             .flex_col()
             .child(self.title_bar(window, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.activity_bar(window, cx))
-                    .child(self.sidebar(window, cx))
-                    .child(self.editor_area(cx)),
-            )
+            .child(workspace)
             .child(self.status_bar(cx));
         let frame = frame.child(content);
         let main_owns_overlay =
