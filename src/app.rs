@@ -10,7 +10,10 @@ use std::{
 
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant, IconButton},
-    editor::{CodeEditor, EditorEvent, LineNumbers},
+    editor::{
+        CodeEditor, EditorEvent, FileHits, FindOptions, FindWidget, LineNumbers, SearchPanel,
+        SymbolOutline, find_all,
+    },
     forms::{
         Highlight, InputEvent, TextInput, code_highlights_with, json_highlights, syntax_of,
     },
@@ -30,7 +33,8 @@ use gpui::{
 
 use crate::{
     files::{self, FileTree},
-    settings::{self, Settings, ThemeChoice},
+    search, settings, symbols,
+    settings::{Settings, ThemeChoice},
 };
 
 /// The app's identity, shared by the macOS bundle and the Linux desktop entry.
@@ -59,6 +63,15 @@ actions!(
         OpenSettings,
         QuickOpenPanel,
         CommandPalettePanel,
+        FindInFile,
+        ReplaceInFile,
+        FindNext,
+        FindPrevious,
+        GoToLine,
+        WorkspaceSearch,
+        SymbolOutlinePanel,
+        WorkspaceSymbols,
+        GoToDefinition,
         QuitApp
     ]
 );
@@ -71,6 +84,9 @@ enum Overlay {
     QuickOpen,
     Commands,
     Settings,
+    Search,
+    Outline,
+    Symbols,
     Prompt(Prompt),
     CloseTab(usize),
 }
@@ -81,8 +97,12 @@ enum OverlayKind {
     QuickOpen,
     Commands,
     Settings,
+    Search,
+    Outline,
+    Symbols,
     OpenFolder,
     SaveAs,
+    GoToLine,
     CloseTab(usize),
 }
 
@@ -93,11 +113,74 @@ struct Prompt {
     _submit: Subscription,
 }
 
+/// 工作区搜索的状态与输入框。
+struct SearchUi {
+    query: Entity<TextInput>,
+    open: bool,
+    results: Vec<FileHits>,
+    hits: usize,
+    truncated: bool,
+    searching: bool,
+    /// 每次查询递增；后台结果回来时只接受最新代号。
+    generation: u64,
+    _query_changed: Subscription,
+}
+
+impl SearchUi {
+    fn new(query: Entity<TextInput>, query_changed: Subscription) -> Self {
+        Self {
+            query,
+            open: false,
+            results: Vec::new(),
+            hits: 0,
+            truncated: false,
+            searching: false,
+            generation: 0,
+            _query_changed: query_changed,
+        }
+    }
+}
+
+/// 文件内查找/替换的状态与输入框。
+struct FindUi {
+    query: Entity<TextInput>,
+    replacement: Entity<TextInput>,
+    options: FindOptions,
+    /// 当前匹配在 `matches` 中的位置。
+    current: usize,
+    /// 是否展开替换行。
+    show_replace: bool,
+    /// 上一次计算的匹配范围。
+    matches: Vec<Range<usize>>,
+    /// 正则无效时的提示。
+    error: Option<SharedString>,
+    /// 查找框是否打开。
+    open: bool,
+    _query_changed: Subscription,
+}
+
+impl FindUi {
+    fn new(query: Entity<TextInput>, replacement: Entity<TextInput>, query_changed: Subscription) -> Self {
+        Self {
+            query,
+            replacement,
+            options: FindOptions::default(),
+            current: 0,
+            show_replace: false,
+            matches: Vec::new(),
+            error: None,
+            open: false,
+            _query_changed: query_changed,
+        }
+    }
+}
+
 /// What a prompt's path is for.
 #[derive(Clone, Copy)]
 enum PromptKind {
     OpenFolder,
     SaveAs { doc: usize, close_after: bool },
+    GoToLine,
 }
 
 /// One open document and the editor that shows it.
@@ -116,6 +199,10 @@ struct Document {
     saved: String,
     /// Whether the text moved on from `saved`.
     dirty: bool,
+    /// 固定标签：不响应关闭按钮，直到被取消固定。
+    pinned: bool,
+    /// 预览标签：下一次预览会替换它，编辑或双击后转为正式标签。
+    preview: bool,
     _changed: Subscription,
     _moved: Subscription,
 }
@@ -147,6 +234,10 @@ pub struct ElyCodeApp {
     cursor: (usize, usize),
     untitled: usize,
     overlay: Overlay,
+    find: Option<FindUi>,
+    search: Option<SearchUi>,
+    /// 工作区符号索引，按需建立；保存或切换工作区后失效。
+    project_symbols: Option<Vec<symbols::ProjectSymbol>>,
     /// Whether the next render should hand focus back to the active editor.
     pending_focus: bool,
     notice: Option<Notice>,
@@ -185,6 +276,9 @@ impl ElyCodeApp {
             cursor: (1, 1),
             untitled: 0,
             overlay: Overlay::None,
+            find: None,
+            search: None,
+            project_symbols: None,
             pending_focus: false,
             notice: None,
             notice_serial: 0,
@@ -194,7 +288,7 @@ impl ElyCodeApp {
             app.load_workspace(root, true, cx);
         }
         if let Some(file) = initial_file {
-            app.open_path(file, window, cx, true);
+            app.open_path(file, window, cx, true, false);
         }
         app
     }
@@ -214,6 +308,15 @@ impl ElyCodeApp {
             KeyBinding::new("cmd-,", OpenSettings, Some(CONTEXT)),
             KeyBinding::new("cmd-shift-l", ToggleTheme, Some(CONTEXT)),
             KeyBinding::new("cmd-shift-g", ToggleGlass, Some(CONTEXT)),
+            KeyBinding::new("cmd-f", FindInFile, Some(CONTEXT)),
+            KeyBinding::new("cmd-alt-f", ReplaceInFile, Some(CONTEXT)),
+            KeyBinding::new("cmd-g", GoToLine, Some(CONTEXT)),
+            KeyBinding::new("f3", FindNext, Some(CONTEXT)),
+            KeyBinding::new("shift-f3", FindPrevious, Some(CONTEXT)),
+            KeyBinding::new("cmd-shift-f", WorkspaceSearch, Some(CONTEXT)),
+            KeyBinding::new("cmd-shift-o", SymbolOutlinePanel, Some(CONTEXT)),
+            KeyBinding::new("cmd-t", WorkspaceSymbols, Some(CONTEXT)),
+            KeyBinding::new("f12", GoToDefinition, Some(CONTEXT)),
             KeyBinding::new("cmd-q", QuitApp, None),
         ];
         #[cfg(not(target_os = "macos"))]
@@ -229,6 +332,15 @@ impl ElyCodeApp {
             KeyBinding::new("ctrl-,", OpenSettings, Some(CONTEXT)),
             KeyBinding::new("ctrl-shift-l", ToggleTheme, Some(CONTEXT)),
             KeyBinding::new("ctrl-shift-g", ToggleGlass, Some(CONTEXT)),
+            KeyBinding::new("ctrl-f", FindInFile, Some(CONTEXT)),
+            KeyBinding::new("ctrl-h", ReplaceInFile, Some(CONTEXT)),
+            KeyBinding::new("ctrl-g", GoToLine, Some(CONTEXT)),
+            KeyBinding::new("f3", FindNext, Some(CONTEXT)),
+            KeyBinding::new("shift-f3", FindPrevious, Some(CONTEXT)),
+            KeyBinding::new("ctrl-shift-f", WorkspaceSearch, Some(CONTEXT)),
+            KeyBinding::new("ctrl-shift-o", SymbolOutlinePanel, Some(CONTEXT)),
+            KeyBinding::new("ctrl-t", WorkspaceSymbols, Some(CONTEXT)),
+            KeyBinding::new("f12", GoToDefinition, Some(CONTEXT)),
             KeyBinding::new("ctrl-q", QuitApp, None),
         ];
         cx.bind_keys(bindings);
@@ -260,6 +372,14 @@ impl ElyCodeApp {
         self.settings.last_folder = Some(root.to_string_lossy().to_string());
         let name = folder_name(&root);
         self.workspace = Some(root);
+        self.project_symbols = None;
+        if let Some(search) = &mut self.search {
+            search.generation += 1;
+            search.results.clear();
+            search.hits = 0;
+            search.truncated = false;
+            search.searching = false;
+        }
         self.persist();
         if !quiet {
             self.set_notice(format!("Opened {name}"), false, cx);
@@ -273,6 +393,7 @@ impl ElyCodeApp {
         window: &mut Window,
         cx: &mut Context<Self>,
         quiet: bool,
+        preview: bool,
     ) {
         let path = if path.is_absolute() {
             path
@@ -297,9 +418,16 @@ impl ElyCodeApp {
             .iter()
             .position(|doc| doc.path.as_deref() == Some(path.as_path()))
         {
+            if !preview {
+                self.docs[ix].preview = false;
+            }
             self.activate(ix, window, cx);
             cx.notify();
             return;
+        }
+
+        if preview {
+            self.close_previous_preview(cx);
         }
 
         let text = match files::read_text(&path) {
@@ -352,6 +480,8 @@ impl ElyCodeApp {
             editor,
             saved: text,
             dirty: false,
+            pinned: false,
+            preview,
             _changed: changed,
             _moved: moved,
         });
@@ -407,6 +537,101 @@ impl ElyCodeApp {
         if self.docs[ix].dirty != dirty {
             self.docs[ix].dirty = dirty;
         }
+        // 预览标签一旦被编辑，就转为正式标签，避免下一次预览把它替换掉。
+        if dirty && self.docs[ix].preview {
+            self.docs[ix].preview = false;
+        }
+        cx.notify();
+    }
+
+    /// 关掉上一个未修改的预览标签；已修改的预览标签转为正式标签。
+    fn close_previous_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.docs.iter().position(|doc| doc.preview) else {
+            return;
+        };
+        if self.docs[ix].dirty {
+            self.docs[ix].preview = false;
+            return;
+        }
+        self.docs.remove(ix);
+        self.active = match self.active {
+            Some(active) if active > ix => Some(active - 1),
+            Some(active) if active == ix => None,
+            other => other,
+        };
+        cx.notify();
+    }
+
+    /// 把指定标签转为正式标签。
+    fn promote_doc(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        if let Some(ix) = self.docs.iter().position(|doc| doc.id == *id) {
+            if self.docs[ix].preview {
+                self.docs[ix].preview = false;
+                cx.notify();
+            }
+        }
+    }
+
+    /// 取消固定指定标签。
+    fn unpin_doc(&mut self, id: &SharedString, cx: &mut Context<Self>) {
+        if let Some(ix) = self.docs.iter().position(|doc| doc.id == *id) {
+            if self.docs[ix].pinned {
+                self.docs[ix].pinned = false;
+                cx.notify();
+            }
+        }
+    }
+
+    /// 固定或取消固定当前标签。固定会同时取消预览状态。
+    fn toggle_active_pin(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else {
+            self.set_notice("没有打开的标签页", false, cx);
+            return;
+        };
+        let pinned = !self.docs[ix].pinned;
+        self.docs[ix].pinned = pinned;
+        if pinned {
+            self.docs[ix].preview = false;
+        }
+        let word = if pinned {
+            "已固定当前标签"
+        } else {
+            "已取消固定当前标签"
+        };
+        self.set_notice(word, false, cx);
+        cx.notify();
+    }
+
+    /// 把当前标签转为预览标签；下一次预览打开时会替换它。
+    fn preview_active(&mut self, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else {
+            self.set_notice("没有打开的标签页", false, cx);
+            return;
+        };
+        if self.docs[ix].dirty {
+            self.set_notice("有未保存修改的标签不能转为预览", true, cx);
+            return;
+        }
+        self.docs[ix].preview = true;
+        self.docs[ix].pinned = false;
+        self.set_notice("当前标签已转为预览", false, cx);
+        cx.notify();
+    }
+
+    /// 拖拽重排标签，保持当前活动文档不变。
+    fn reorder_doc(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from >= self.docs.len() || to >= self.docs.len() || from == to {
+            return;
+        }
+        let active_id = self
+            .active
+            .and_then(|ix| self.docs.get(ix))
+            .map(|doc| doc.id.clone());
+        let doc = self.docs.remove(from);
+        let to = to.min(self.docs.len());
+        self.docs.insert(to, doc);
+        self.active = active_id
+            .and_then(|id| self.docs.iter().position(|doc| doc.id == id));
         cx.notify();
     }
 
@@ -437,6 +662,8 @@ impl ElyCodeApp {
             editor,
             saved: String::new(),
             dirty: false,
+            pinned: false,
+            preview: false,
             _changed: changed,
             _moved: moved,
         });
@@ -471,6 +698,10 @@ impl ElyCodeApp {
 
     fn request_close(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         if ix >= self.docs.len() {
+            return;
+        }
+        if self.docs[ix].pinned {
+            self.set_notice("固定的标签页不能关闭，请先取消固定", false, cx);
             return;
         }
         if self.docs[ix].dirty {
@@ -555,7 +786,8 @@ impl ElyCodeApp {
                 };
                 self.remember_recent(&path);
                 self.persist();
-                self.set_notice(format!("Saved {title}"), false, cx);
+                self.project_symbols = None;
+                self.set_notice(format!("已保存 {title}"), false, cx);
                 cx.notify();
                 true
             }
@@ -656,7 +888,8 @@ impl ElyCodeApp {
         self.refresh_index();
         self.remember_recent(&path);
         self.persist();
-        self.set_notice(format!("Saved {title}"), false, cx);
+        self.project_symbols = None;
+        self.set_notice(format!("已保存 {title}"), false, cx);
         Ok(())
     }
 
@@ -743,6 +976,10 @@ impl ElyCodeApp {
                     Err(error) => self.set_notice(error, true, cx),
                 }
             }
+            PromptKind::GoToLine => {
+                self.overlay = Overlay::None;
+                self.jump_to_line(&text, cx);
+            }
         }
         self.pending_focus = true;
         cx.notify();
@@ -751,9 +988,9 @@ impl ElyCodeApp {
     fn open_relative(&mut self, path: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
         let path = PathBuf::from(path.to_string());
         if path.is_absolute() {
-            self.open_path(path, window, cx, false);
+            self.open_path(path, window, cx, false, true);
         } else if let Some(root) = &self.workspace {
-            self.open_path(root.join(path), window, cx, false);
+            self.open_path(root.join(path), window, cx, false, true);
         } else {
             self.set_notice("Open a folder first", false, cx);
         }
@@ -772,7 +1009,7 @@ impl ElyCodeApp {
             }
             cx.notify();
         } else {
-            self.open_path(path, window, cx, false);
+            self.open_path(path, window, cx, false, true);
         }
     }
 
@@ -793,6 +1030,7 @@ impl ElyCodeApp {
         if let Some(tree) = &mut self.tree {
             tree.refresh();
         }
+        self.project_symbols = None;
     }
 
     fn remember_recent(&mut self, path: &Path) {
@@ -905,6 +1143,871 @@ impl ElyCodeApp {
         cx.notify();
     }
 
+    /// 打开文件内查找；`show_replace` 为真时同时展开替换行。
+    fn open_find(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        show_replace: bool,
+    ) {
+        if self.active.is_none() {
+            self.set_notice("没有打开的文档", false, cx);
+            return;
+        }
+        if self.find.is_none() {
+            let query = cx.new(|cx| {
+                TextInput::new(window, cx)
+                    .placeholder("查找")
+                    .label("查找")
+            });
+            let replacement = cx.new(|cx| {
+                TextInput::new(window, cx)
+                    .placeholder("替换为")
+                    .label("替换为")
+            });
+            let query_changed =
+                cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
+                    if *event == InputEvent::Changed {
+                        if let Some(find) = &mut this.find {
+                            find.current = 0;
+                        }
+                        cx.notify();
+                    }
+                });
+            self.find = Some(FindUi::new(query, replacement, query_changed));
+        }
+        if let Some(find) = &mut self.find {
+            find.open = true;
+            find.show_replace = show_replace;
+        }
+        let focus = self
+            .find
+            .as_ref()
+            .expect("查找框刚创建")
+            .query
+            .read(cx)
+            .focus_handle(cx);
+        window.focus(&focus, cx);
+        self.pending_focus = false;
+        cx.notify();
+    }
+
+    /// 关闭查找框，并清掉编辑器里的匹配底色。
+    fn close_find(&mut self, cx: &mut Context<Self>) {
+        if let Some(find) = &mut self.find {
+            find.open = false;
+            find.matches.clear();
+            find.error = None;
+        }
+        if let Some(editor) = self
+            .active
+            .and_then(|ix| self.docs.get(ix))
+            .map(|doc| doc.editor.clone())
+        {
+            editor.update(cx, |editor, cx| editor.set_backgrounds(Vec::new(), cx));
+        }
+        self.pending_focus = true;
+        cx.notify();
+    }
+
+    /// 在匹配之间前进或后退。
+    fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        if !find.open || find.matches.is_empty() {
+            return;
+        }
+        let total = find.matches.len();
+        find.current = if forward {
+            (find.current + 1) % total
+        } else {
+            (find.current + total - 1) % total
+        };
+        cx.notify();
+    }
+
+    /// 选项变化后从第一个匹配重新开始。
+    fn find_options_changed(&mut self, options: FindOptions, cx: &mut Context<Self>) {
+        if let Some(find) = &mut self.find {
+            find.options = options;
+            find.current = 0;
+            cx.notify();
+        }
+    }
+
+    /// 替换当前匹配或全部匹配。
+    fn find_replace(&mut self, all: bool, cx: &mut Context<Self>) {
+        let Some(find) = self.find.as_ref() else {
+            return;
+        };
+        if !find.open {
+            return;
+        }
+        let query = find.query.read(cx).text().to_string();
+        let replacement = find.replacement.read(cx).text().to_string();
+        let options = find.options;
+        let current = find.current;
+        let Some(ix) = self.active else {
+            return;
+        };
+        let editor = self.docs[ix].editor.clone();
+        let text = editor.read(cx).text().to_string();
+        let Ok(ranges) = find_all(&text, &query, options) else {
+            return;
+        };
+        if ranges.is_empty() {
+            return;
+        }
+        let edits: Vec<(Range<usize>, String)> = if all {
+            ranges
+                .into_iter()
+                .map(|range| (range, replacement.clone()))
+                .collect()
+        } else {
+            let at = current.min(ranges.len() - 1);
+            vec![(ranges[at].clone(), replacement)]
+        };
+        editor.update(cx, |editor, cx| editor.edit(edits, cx));
+        if let Some(find) = &mut self.find {
+            find.current = 0;
+        }
+        cx.notify();
+    }
+
+    /// 查找框与当前文档的匹配底色；没有打开查找时返回 `None`。
+    fn find_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (query, replacement, options, show_replace) = {
+            let find = self.find.as_ref()?;
+            if !find.open {
+                return None;
+            }
+            (
+                find.query.clone(),
+                find.replacement.clone(),
+                find.options,
+                find.show_replace,
+            )
+        };
+        let editor = self
+            .active
+            .and_then(|ix| self.docs.get(ix))
+            .map(|doc| doc.editor.clone())?;
+        let text = editor.read(cx).text().to_string();
+        let query_text = query.read(cx).text().to_string();
+        let found = find_all(&text, &query_text, options);
+        let colors = cx.theme().colors.clone();
+        let (ranges, error) = match &found {
+            Ok(ranges) => (ranges.clone(), None),
+            Err(message) => (Vec::new(), Some(SharedString::from(message.clone()))),
+        };
+        let total = ranges.len();
+        let current = {
+            let find = self.find.as_mut()?;
+            find.matches = ranges.clone();
+            find.error = error.clone();
+            if total == 0 {
+                find.current = 0;
+            } else {
+                find.current = find.current.min(total - 1);
+            }
+            find.current
+        };
+        let chosen = (total > 0).then_some(current);
+        let marks: Vec<(Range<usize>, gpui::Hsla)> = ranges
+            .iter()
+            .enumerate()
+            .map(|(ix, range)| {
+                let wash = if Some(ix) == chosen {
+                    colors.warning.opacity(0.45)
+                } else {
+                    colors.warning.opacity(0.2)
+                };
+                (range.clone(), wash)
+            })
+            .collect();
+        let selected = chosen.map(|ix| ranges[ix].clone());
+        editor.update(cx, |editor, cx| {
+            editor.set_backgrounds(marks, cx);
+            if let Some(range) = selected {
+                editor.select([range], cx);
+            }
+        });
+
+        let this = cx.entity();
+        let on_options = {
+            let this = this.clone();
+            move |next: FindOptions, _: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| this.find_options_changed(next, cx));
+            }
+        };
+        let on_step = {
+            let this = this.clone();
+            move |forward: bool, _: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| this.find_step(forward, cx));
+            }
+        };
+        let on_toggle_replace = {
+            let this = this.clone();
+            move |show: bool, _: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(find) = &mut this.find {
+                        find.show_replace = show;
+                    }
+                    cx.notify();
+                });
+            }
+        };
+        let on_replace = {
+            let this = this.clone();
+            move |all: bool, _: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| this.find_replace(all, cx));
+            }
+        };
+        let on_close = {
+            let this = this.clone();
+            move |_: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| this.close_find(cx));
+            }
+        };
+        let widget = FindWidget::new("find-widget", &query, chosen, total)
+            .options(options)
+            .on_options(on_options)
+            .on_step(on_step)
+            .on_toggle_replace(on_toggle_replace)
+            .on_replace(on_replace)
+            .on_close(on_close);
+        let widget = if show_replace {
+            widget.replace(&replacement)
+        } else {
+            widget
+        };
+        let widget = if let Some(error) = error {
+            widget.error(error)
+        } else {
+            widget
+        };
+        Some(
+            div()
+                .absolute()
+                .top_1()
+                .right_4()
+                .child(widget)
+                .into_any_element(),
+        )
+    }
+
+    /// 打开“跳转到行”提示框。
+    fn open_goto_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active.is_none() {
+            self.set_notice("没有打开的文档", false, cx);
+            return;
+        }
+        let initial = format!("{}:{}", self.cursor.0, self.cursor.1);
+        self.open_prompt(
+            PromptKind::GoToLine,
+            initial,
+            "行号，或行:列",
+            window,
+            cx,
+        );
+    }
+
+    /// 解析“行”或“行:列”，把光标移到对应位置。
+    fn jump_to_line(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.trim();
+        let (line_text, column_text) = text
+            .split_once(':')
+            .or_else(|| text.split_once(','))
+            .map_or((text, None), |(line, column)| (line, Some(column)));
+        let Ok(line) = line_text.trim().parse::<usize>() else {
+            self.set_notice("请输入有效的行号", true, cx);
+            return;
+        };
+        if line == 0 {
+            self.set_notice("行号从 1 开始", true, cx);
+            return;
+        }
+        let column = match column_text {
+            Some(column) => match column.trim().parse::<usize>() {
+                Ok(column) if column > 0 => Some(column),
+                _ => {
+                    self.set_notice("请输入有效的列号", true, cx);
+                    return;
+                }
+            },
+            None => None,
+        };
+        let Some(ix) = self.active else {
+            self.set_notice("没有打开的文档", false, cx);
+            return;
+        };
+        let editor = self.docs[ix].editor.clone();
+        let (line, column, offset) = {
+            let editor = editor.read(cx);
+            let buffer = editor.buffer();
+            let lines = buffer.lines().max(1);
+            let line = line.min(lines);
+            let column = column.unwrap_or(1);
+            let offset = buffer.offset(line - 1, column - 1);
+            (line, column, offset)
+        };
+        editor.update(cx, |editor, cx| editor.select([offset..offset], cx));
+        self.cursor = (line, column);
+        self.pending_focus = true;
+        self.set_notice(format!("已跳转到第 {line} 行"), false, cx);
+        cx.notify();
+    }
+
+    /// 打开工作区搜索。
+    fn open_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.workspace.is_none() {
+            self.set_notice("请先打开一个文件夹", false, cx);
+            return;
+        }
+        if self.search.is_none() {
+            let query = cx.new(|cx| {
+                TextInput::new(window, cx)
+                    .placeholder("搜索工作区")
+                    .label("搜索工作区")
+            });
+            let query_changed = cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
+                if *event == InputEvent::Changed {
+                    this.start_workspace_search(cx);
+                }
+            });
+            self.search = Some(SearchUi::new(query, query_changed));
+        }
+        if let Some(search) = &mut self.search {
+            search.open = true;
+        }
+        self.overlay = Overlay::Search;
+        self.pending_focus = false;
+        let focus = self
+            .search
+            .as_ref()
+            .expect("搜索框刚创建")
+            .query
+            .read(cx)
+            .focus_handle(cx);
+        window.focus(&focus, cx);
+        self.start_workspace_search(cx);
+        cx.notify();
+    }
+
+    /// 在后台按当前查询扫描工作区，丢弃过期结果。
+    fn start_workspace_search(&mut self, cx: &mut Context<Self>) {
+        let Some(search) = &mut self.search else {
+            return;
+        };
+        search.generation += 1;
+        let generation = search.generation;
+        let query = search.query.read(cx).text().trim().to_string();
+        if query.is_empty() {
+            search.results.clear();
+            search.hits = 0;
+            search.truncated = false;
+            search.searching = false;
+            cx.notify();
+            return;
+        }
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        search.searching = true;
+        let files: Vec<String> = self.files.iter().map(|path| path.to_string()).collect();
+        let executor = cx.background_executor().clone();
+        let timer = executor.clone();
+        let task = executor.spawn(async move {
+            timer.timer(Duration::from_millis(180)).await;
+            search::search_workspace(
+                &root,
+                &files,
+                &query,
+                FindOptions::default(),
+                500,
+                4000,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(search) = &mut this.search {
+                    if search.generation == generation {
+                        search.results = outcome.files;
+                        search.hits = outcome.hits;
+                        search.truncated = outcome.truncated;
+                        search.searching = false;
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 从搜索结果打开文件并落到对应行。
+    fn open_search_result(
+        &mut self,
+        path: &SharedString,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let path = PathBuf::from(path.to_string());
+        let full = if path.is_absolute() {
+            path
+        } else {
+            root.join(path)
+        };
+        self.overlay = Overlay::None;
+        self.open_path(full, window, cx, false, false);
+        self.jump_active_to_line(line, window, cx);
+    }
+
+    /// 打开当前文件的符号大纲。
+    fn open_outline(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active.is_none() {
+            self.set_notice("没有打开的文档", false, cx);
+            return;
+        }
+        self.overlay = Overlay::Outline;
+        self.pending_focus = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// 打开工作区符号面板；第一次打开时建立索引。
+    fn open_symbols(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ensure_symbol_index(cx) {
+            return;
+        }
+        self.overlay = Overlay::Symbols;
+        self.pending_focus = false;
+        let _ = window;
+        cx.notify();
+    }
+
+    /// 按需建立工作区符号索引；返回是否可用。
+    fn ensure_symbol_index(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.project_symbols.is_some() {
+            return true;
+        }
+        let Some(root) = self.workspace.clone() else {
+            self.set_notice("请先打开一个文件夹", false, cx);
+            return false;
+        };
+        let files: Vec<String> = self.files.iter().map(|path| path.to_string()).collect();
+        let index = symbols::index_workspace(&root, &files, 5000, 20_000);
+        let count = index.len();
+        self.project_symbols = Some(index);
+        if count == 0 {
+            self.set_notice("没有识别到符号", false, cx);
+        } else {
+            self.set_notice(format!("符号索引：{count} 项"), false, cx);
+        }
+        true
+    }
+
+    /// 打开索引中的第 `ix` 个符号。
+    fn open_project_symbol(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(symbol) = self
+            .project_symbols
+            .as_ref()
+            .and_then(|index| index.get(ix))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(root) = self.workspace.clone() else {
+            return;
+        };
+        let path = root.join(symbol.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        self.overlay = Overlay::None;
+        self.open_path(path, window, cx, false, false);
+        self.jump_active_to_name(&symbol.name, symbol.line, window, cx);
+    }
+
+    /// 把当前编辑器光标移到某一行的行首。
+    fn jump_active_to_line(
+        &mut self,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.active else {
+            return;
+        };
+        let editor = self.docs[ix].editor.clone();
+        let (line, offset) = {
+            let editor = editor.read(cx);
+            let buffer = editor.buffer();
+            let line = line.min(buffer.lines().saturating_sub(1));
+            (line, buffer.offset(line, 0))
+        };
+        editor.update(cx, |editor, cx| editor.select([offset..offset], cx));
+        self.cursor = (line + 1, 1);
+        let focus = editor.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.pending_focus = false;
+        cx.notify();
+    }
+
+    /// 把当前编辑器光标移到某个符号名上。
+    fn jump_active_to_name(
+        &mut self,
+        name: &str,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self.active else {
+            return;
+        };
+        let editor = self.docs[ix].editor.clone();
+        let (line, range) = {
+            let editor = editor.read(cx);
+            let buffer = editor.buffer();
+            let line = line.min(buffer.lines().saturating_sub(1));
+            let line_text = buffer.line(line);
+            let start = buffer.offset(line, 0);
+            let local = symbols::name_in_line(line_text, name).unwrap_or(0..0);
+            (line, start + local.start..start + local.end)
+        };
+        let column = range.start.saturating_sub(
+            editor.read(cx).buffer().offset(line, 0),
+        ) + 1;
+        editor.update(cx, |editor, cx| editor.select([range], cx));
+        self.cursor = (line + 1, column);
+        let focus = editor.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.pending_focus = false;
+        cx.notify();
+    }
+
+    /// 以光标所在单词查找工作区符号定义。
+    fn go_to_definition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ix) = self.active else {
+            self.set_notice("没有打开的文档", false, cx);
+            return;
+        };
+        let editor = self.docs[ix].editor.clone();
+        let word = {
+            let editor = editor.read(cx);
+            let head = editor.primary().head;
+            editor.buffer().word_at(head)
+        };
+        let name = editor.read(cx).text()[word].to_string();
+        if name.trim().is_empty() {
+            self.set_notice("光标不在一个名字上", false, cx);
+            return;
+        }
+        if !self.ensure_symbol_index(cx) {
+            return;
+        }
+        let found = self.project_symbols.as_ref().and_then(|index| {
+            index
+                .iter()
+                .position(|symbol| symbol.name == name)
+        });
+        match found {
+            Some(found) => self.open_project_symbol(found, window, cx),
+            None => {
+                self.set_notice(format!("未找到“{name}”的定义"), true, cx);
+            }
+        }
+    }
+
+    /// 工作区搜索浮层。
+    fn search_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (query, results, hits, truncated, searching) = {
+            let search = self.search.as_ref()?;
+            if !search.open {
+                return None;
+            }
+            (
+                search.query.clone(),
+                search.results.clone(),
+                search.hits,
+                search.truncated,
+                search.searching,
+            )
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let text_sm = theme.text_size(TextSize::Sm);
+        let this = cx.entity();
+        let close = {
+            let this = this.clone();
+            IconButton::new("search-close", IconName::X)
+                .size(ControlSize::Sm)
+                .tooltip("关闭")
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.overlay = Overlay::None;
+                        this.pending_focus = true;
+                        cx.notify();
+                    });
+                })
+        };
+        let status = if searching {
+            "搜索中…".to_string()
+        } else if hits == 0 {
+            if query.read(cx).text().trim().is_empty() {
+                "输入内容开始搜索".to_string()
+            } else {
+                "没有匹配".to_string()
+            }
+        } else {
+            let mut text = format!("{} 个结果，{} 个文件", hits, results.len());
+            if truncated {
+                text.push_str("（已截断）");
+            }
+            text
+        };
+        let open = {
+            let this = this.clone();
+            move |path: &SharedString, line: usize, window: &mut Window, cx: &mut App| {
+                let path = path.clone();
+                let _ = this.update(cx, |this, cx| {
+                    this.open_search_result(&path, line, window, cx);
+                });
+            }
+        };
+        let results_panel = if results.is_empty() {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(text_sm)
+                .text_color(colors.fg_subtle)
+                .child("没有结果")
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(SearchPanel::new("workspace-search-panel", results).on_open(open))
+                .into_any_element()
+        };
+        let card = div()
+            .w(px(760.0))
+            .h(px(540.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_size(text_sm)
+            .text_color(colors.fg)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Lg))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("在工作区中搜索"),
+                    )
+                    .child(close),
+            )
+            .child(query)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_subtle)
+                    .child(status)
+                    .child("Ctrl+Shift+F"),
+            )
+            .child(results_panel);
+        let dismiss = cx.entity();
+        Some(
+            Backdrop::new("search-scrim")
+                .on_dismiss(move |_window, cx| {
+                    let _ = dismiss.update(cx, |this, cx| {
+                        this.overlay = Overlay::None;
+                        this.pending_focus = true;
+                        cx.notify();
+                    });
+                })
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// 当前文件的符号大纲浮层。
+    fn outline_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (symbols, line) = {
+            let ix = self.active?;
+            let doc = self.docs.get(ix)?;
+            let text = doc.editor.read(cx).text().to_string();
+            let path = doc
+                .path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(doc.title.to_string()));
+            let symbols = symbols::outline(&text, &path);
+            (symbols, self.cursor.0.saturating_sub(1))
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let this = cx.entity();
+        let close = {
+            let this = this.clone();
+            IconButton::new("outline-close", IconName::X)
+                .size(ControlSize::Sm)
+                .tooltip("关闭")
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.overlay = Overlay::None;
+                        this.pending_focus = true;
+                        cx.notify();
+                    });
+                })
+        };
+        let pick = {
+            let this = this.clone();
+            move |line: usize, window: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| {
+                    this.overlay = Overlay::None;
+                    this.jump_active_to_line(line, window, cx);
+                });
+            }
+        };
+        let body = if symbols.is_empty() {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(theme.text_size(TextSize::Sm))
+                .text_color(colors.fg_subtle)
+                .child("当前文件没有识别到符号")
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    SymbolOutline::new("outline-tree", symbols)
+                        .cursor(line)
+                        .on_pick(pick),
+                )
+                .into_any_element()
+        };
+        let card = div()
+            .w(px(380.0))
+            .h(px(520.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_color(colors.fg)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Lg))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("符号大纲"),
+                    )
+                    .child(close),
+            )
+            .child(body);
+        let dismiss = cx.entity();
+        Some(
+            Backdrop::new("outline-scrim")
+                .on_dismiss(move |_window, cx| {
+                    let _ = dismiss.update(cx, |this, cx| {
+                        this.overlay = Overlay::None;
+                        this.pending_focus = true;
+                        cx.notify();
+                    });
+                })
+                .child(card)
+                .into_any_element(),
+        )
+    }
+
+    /// 工作区符号面板。
+    fn symbols_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let index = self.project_symbols.as_ref()?;
+        let commands: Vec<Command> = index
+            .iter()
+            .take(5000)
+            .enumerate()
+            .map(|(ix, symbol)| {
+                let label = match &symbol.detail {
+                    Some(detail) => format!(
+                        "{}  ·  {}  ·  {}:{}",
+                        symbol.name,
+                        detail,
+                        symbol.path,
+                        symbol.line + 1
+                    ),
+                    None => format!(
+                        "{}  ·  {}:{}",
+                        symbol.name,
+                        symbol.path,
+                        symbol.line + 1
+                    ),
+                };
+                Command::new(format!("symbol:{ix}"), label).icon(symbol.kind.icon())
+            })
+            .collect();
+        let close = cx.entity();
+        let run = cx.entity();
+        Some(
+            CommandPalette::new("workspace-symbols", move |_window, cx| {
+                let _ = close.update(cx, |this, cx| this.dismiss_overlay(cx));
+            })
+            .group("工作区符号", commands)
+            .on_run(move |value, window, cx| {
+                if let Some(ix) = value
+                    .strip_prefix("symbol:")
+                    .and_then(|ix| ix.parse::<usize>().ok())
+                {
+                    let _ = run.update(cx, |this, cx| this.open_project_symbol(ix, window, cx));
+                }
+            })
+            .into_any_element(),
+        )
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_focus = false;
         self.overlay = Overlay::Settings;
@@ -944,6 +2047,15 @@ impl ElyCodeApp {
                     self.request_close(ix, window, cx);
                 }
             }
+            "file.pin" => self.toggle_active_pin(cx),
+            "file.preview" => self.preview_active(cx),
+            "edit.find" => self.open_find(window, cx, false),
+            "edit.replace" => self.open_find(window, cx, true),
+            "edit.goto_line" => self.open_goto_prompt(window, cx),
+            "edit.workspace_search" => self.open_workspace_search(window, cx),
+            "edit.outline" => self.open_outline(window, cx),
+            "edit.symbols" => self.open_symbols(window, cx),
+            "edit.definition" => self.go_to_definition(window, cx),
             "view.quick_open" => self.open_quick_open(cx),
             "view.commands" => self.open_commands(cx),
             "view.sidebar" => self.set_sidebar(!self.settings.sidebar, cx),
@@ -961,9 +2073,13 @@ impl ElyCodeApp {
             Overlay::QuickOpen => Some(OverlayKind::QuickOpen),
             Overlay::Commands => Some(OverlayKind::Commands),
             Overlay::Settings => Some(OverlayKind::Settings),
+            Overlay::Search => Some(OverlayKind::Search),
+            Overlay::Outline => Some(OverlayKind::Outline),
+            Overlay::Symbols => Some(OverlayKind::Symbols),
             Overlay::Prompt(prompt) => Some(match prompt.kind {
                 PromptKind::OpenFolder => OverlayKind::OpenFolder,
                 PromptKind::SaveAs { .. } => OverlayKind::SaveAs,
+                PromptKind::GoToLine => OverlayKind::GoToLine,
             }),
             Overlay::CloseTab(ix) => Some(OverlayKind::CloseTab(*ix)),
         }
@@ -1526,6 +2642,8 @@ impl ElyCodeApp {
                 EditorTab::new(doc.id.clone(), doc.title.clone())
                     .icon(icon)
                     .dirty(doc.dirty)
+                    .pinned(doc.pinned)
+                    .preview(doc.preview)
             })
             .collect();
         let selected = self
@@ -1547,6 +2665,26 @@ impl ElyCodeApp {
                 let _ = this.update(cx, |this, cx| this.close_doc_id(&id, window, cx));
             }
         };
+        let on_pin = {
+            let this = this.clone();
+            move |id: &SharedString, _: &mut Window, cx: &mut App| {
+                let id = id.clone();
+                let _ = this.update(cx, |this, cx| this.unpin_doc(&id, cx));
+            }
+        };
+        let on_keep = {
+            let this = this.clone();
+            move |id: &SharedString, _: &mut Window, cx: &mut App| {
+                let id = id.clone();
+                let _ = this.update(cx, |this, cx| this.promote_doc(&id, cx));
+            }
+        };
+        let on_reorder = {
+            let this = this.clone();
+            move |from: usize, to: usize, _: &mut Window, cx: &mut App| {
+                let _ = this.update(cx, |this, cx| this.reorder_doc(from, to, cx));
+            }
+        };
         let on_empty = {
             let this = this.clone();
             move |window: &mut Window, cx: &mut App| {
@@ -1557,11 +2695,15 @@ impl ElyCodeApp {
             .selected(selected)
             .on_select(on_select)
             .on_close(on_close)
+            .on_pin(on_pin)
+            .on_keep(on_keep)
+            .on_reorder(on_reorder)
             .on_empty(on_empty);
         let editor = self
             .active
             .and_then(|ix| self.docs.get(ix))
             .map(|doc| doc.editor.clone());
+        let find = self.find_overlay(cx);
         div()
             .flex()
             .flex_col()
@@ -1571,11 +2713,13 @@ impl ElyCodeApp {
             .child(tabs)
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .children(editor),
+                    .children(editor)
+                    .children(find),
             )
             .into_any_element()
     }
@@ -1796,7 +2940,12 @@ impl ElyCodeApp {
             OverlayKind::QuickOpen => self.quick_open_overlay(cx),
             OverlayKind::Commands => self.command_palette_overlay(cx),
             OverlayKind::Settings => self.settings_overlay(cx),
-            OverlayKind::OpenFolder | OverlayKind::SaveAs => self.prompt_overlay(cx),
+            OverlayKind::Search => self.search_overlay(cx).unwrap_or_else(|| div().into_any_element()),
+            OverlayKind::Outline => self.outline_overlay(cx).unwrap_or_else(|| div().into_any_element()),
+            OverlayKind::Symbols => self.symbols_overlay(cx).unwrap_or_else(|| div().into_any_element()),
+            OverlayKind::OpenFolder | OverlayKind::SaveAs | OverlayKind::GoToLine => {
+                self.prompt_overlay(cx)
+            }
             OverlayKind::CloseTab(ix) => self.close_tab_overlay(ix, cx),
         };
         Some(
@@ -1828,6 +2977,10 @@ impl ElyCodeApp {
 
     fn command_palette_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mac = cfg!(target_os = "macos");
+        let pinned = self
+            .active
+            .and_then(|ix| self.docs.get(ix))
+            .is_some_and(|doc| doc.pinned);
         let key = |stroke: &str| -> SharedString {
             if mac {
                 SharedString::from(format!("cmd-{stroke}"))
@@ -1841,60 +2994,108 @@ impl ElyCodeApp {
             let _ = close.update(cx, |this, cx| this.dismiss_overlay(cx));
         })
         .group(
-            "File",
+            "文件",
             [
-                Command::new("file.new", "New file")
+                Command::new("file.new", "新建文件")
                     .icon(IconName::FilePlus)
                     .keys(key("n")),
-                Command::new("file.open_folder", "Open folder…")
+                Command::new("file.open_folder", "打开文件夹…")
                     .icon(IconName::FolderOpen)
                     .keys(key("o")),
-                Command::new("file.save", "Save")
+                Command::new("file.save", "保存")
                     .icon(IconName::Save)
                     .keys(key("s")),
-                Command::new("file.save_as", "Save as…")
+                Command::new("file.save_as", "另存为…")
                     .icon(IconName::Save)
                     .keys(if mac {
                         SharedString::from("cmd-shift-s")
                     } else {
                         SharedString::from("ctrl-shift-s")
                     }),
-                Command::new("file.close", "Close tab")
+                Command::new("file.close", "关闭标签页")
                     .icon(IconName::X)
                     .keys(key("w")),
+                Command::new(
+                    "file.pin",
+                    if pinned {
+                        "取消固定当前标签"
+                    } else {
+                        "固定当前标签"
+                    },
+                )
+                .icon(IconName::Pin),
+                Command::new("file.preview", "转为预览标签").icon(IconName::Eye),
             ],
         )
         .group(
-            "View",
+            "编辑",
             [
-                Command::new("view.quick_open", "Quick open…")
+                Command::new("edit.find", "查找…")
+                    .icon(IconName::Search)
+                    .keys(key("f")),
+                Command::new("edit.replace", "替换…")
+                    .icon(IconName::SquarePen)
+                    .keys(if mac {
+                        SharedString::from("cmd-alt-f")
+                    } else {
+                        SharedString::from("ctrl-h")
+                    }),
+                Command::new("edit.goto_line", "跳转到行…")
+                    .icon(IconName::ListOrdered)
+                    .keys(key("g")),
+                Command::new("edit.workspace_search", "在工作区中搜索…")
+                    .icon(IconName::Search)
+                    .keys(if mac {
+                        SharedString::from("cmd-shift-f")
+                    } else {
+                        SharedString::from("ctrl-shift-f")
+                    }),
+                Command::new("edit.outline", "符号大纲…")
+                    .icon(IconName::ListOrdered)
+                    .keys(if mac {
+                        SharedString::from("cmd-shift-o")
+                    } else {
+                        SharedString::from("ctrl-shift-o")
+                    }),
+                Command::new("edit.symbols", "工作区符号…")
+                    .icon(IconName::Braces)
+                    .keys(key("t")),
+                Command::new("edit.definition", "转到定义")
+                    .icon(IconName::CornerDownRight)
+                    .keys("f12"),
+            ],
+        )
+        .group(
+            "视图",
+            [
+                Command::new("view.quick_open", "快速打开…")
                     .icon(IconName::Search)
                     .keys(key("p")),
-                Command::new("view.commands", "Commands…")
+                Command::new("view.commands", "命令面板…")
                     .icon(IconName::Command)
                     .keys(if mac {
                         SharedString::from("cmd-shift-p")
                     } else {
                         SharedString::from("ctrl-shift-p")
                     }),
-                Command::new("view.sidebar", "Toggle sidebar")
+                Command::new("view.sidebar", "显示或隐藏侧栏")
                     .icon(IconName::PanelLeft)
                     .keys(key("b")),
-                Command::new("view.theme", "Toggle theme")
+                Command::new("view.theme", "切换主题")
                     .icon(IconName::Sun)
                     .keys(if mac {
                         SharedString::from("cmd-shift-l")
                     } else {
                         SharedString::from("ctrl-shift-l")
                     }),
-                Command::new("view.glass", "Toggle glass")
+                Command::new("view.glass", "切换毛玻璃")
                     .icon(IconName::Layers)
                     .keys(if mac {
                         SharedString::from("cmd-shift-g")
                     } else {
                         SharedString::from("ctrl-shift-g")
                     }),
-                Command::new("view.settings", "Settings")
+                Command::new("view.settings", "设置")
                     .icon(IconName::Settings)
                     .keys(if mac {
                         SharedString::from("cmd-,")
@@ -1904,8 +3105,8 @@ impl ElyCodeApp {
             ],
         )
         .group(
-            "App",
-            [Command::new("app.quit", "Quit ElyCode")
+            "应用",
+            [Command::new("app.quit", "退出 ElyCode")
                 .icon(IconName::LogOut)
                 .keys(if mac {
                     SharedString::from("cmd-q")
@@ -2182,8 +3383,12 @@ impl ElyCodeApp {
                 "A path on this machine. Relative paths resolve from the current folder.",
             ),
             PromptKind::SaveAs { .. } => (
-                "Save as",
-                "Relative paths resolve from the workspace. Missing folders are created.",
+                "另存为",
+                "相对路径按工作区解析；缺少的目录会自动创建。",
+            ),
+            PromptKind::GoToLine => (
+                "跳转到行",
+                "输入行号，或“行:列”，例如 42 或 42:8。",
             ),
         };
         let this = cx.entity();
@@ -2424,6 +3629,41 @@ impl Render for ElyCodeApp {
             }))
             .on_action(cx.listener(|this, _: &CommandPalettePanel, _, cx| {
                 this.open_commands(cx)
+            }))
+            .on_action(cx.listener(|this, _: &FindInFile, window, cx| {
+                this.open_find(window, cx, false)
+            }))
+            .on_action(cx.listener(|this, _: &ReplaceInFile, window, cx| {
+                this.open_find(window, cx, true)
+            }))
+            .on_action(cx.listener(|this, _: &FindNext, window, cx| {
+                if this.find.as_ref().is_some_and(|find| find.open) {
+                    this.find_step(true, cx);
+                } else {
+                    this.open_find(window, cx, false);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindPrevious, window, cx| {
+                if this.find.as_ref().is_some_and(|find| find.open) {
+                    this.find_step(false, cx);
+                } else {
+                    this.open_find(window, cx, false);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &GoToLine, window, cx| {
+                this.open_goto_prompt(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &WorkspaceSearch, window, cx| {
+                this.open_workspace_search(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SymbolOutlinePanel, window, cx| {
+                this.open_outline(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &WorkspaceSymbols, window, cx| {
+                this.open_symbols(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &GoToDefinition, window, cx| {
+                this.go_to_definition(window, cx)
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && !matches!(&this.overlay, Overlay::None) {

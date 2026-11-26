@@ -3,7 +3,9 @@
 
 mod app;
 mod files;
+mod search;
 mod settings;
+mod symbols;
 
 use std::path::PathBuf;
 
@@ -94,6 +96,8 @@ fn main() {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             ely_gpui_component::init(cx).expect("Ely failed to start");
+            // Ely 内置组件（查找框、命令面板、编辑器输入框等）默认使用简体中文。
+            cx.set_global(ely_gpui_component::i18n::I18n::new("zh-CN"));
             if let Some(mode) = initial_mode {
                 Theme::set_mode_now(mode, cx);
             }
