@@ -10,6 +10,8 @@ publish = false
 [dependencies]
 # Ely's component library, pinned to the revision this editor was written against.
 ely-gpui-component = { git = "https://github.com/ELY-Open-Source/Ely-GPUI-Components.git", rev = "3a7f960b457b6c0d155264a97923f1e85062ad03" }
+# Git 面板错误上下文；不链接 libgit2。
+anyhow = "1"
 env_logger = "0.11"
 gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit", "wayland", "x11"] }
@@ -17,6 +19,8 @@ log = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 删除文件/文件夹时送入系统回收站，不直接永久删除。
+trash = "5"
 
 [profile.release]
 lto = "thin"

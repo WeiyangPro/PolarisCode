@@ -5,7 +5,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::theme_presets::{CustomTheme, ELY_DARK, valid};
+use crate::{
+    syntax_plugins::{SyntaxPluginSpec, official_specs},
+    theme_presets::{CustomTheme, ELY_DARK, valid},
+};
 
 /// 界面字号档位，单位为 px；与 ELYTerminal 的界面字号范围一致。
 pub const UI_FONT_SIZES: [f32; 5] = [12.0, 13.0, 14.0, 15.0, 16.0];
@@ -55,6 +58,9 @@ pub struct Settings {
     pub theme: String,
     /// 用户用 Ely Terminal 方式创建的主题。
     pub custom_themes: Vec<CustomTheme>,
+    /// 用户导入的语法插件；官方插件编译在程序里。
+    #[serde(default)]
+    pub syntax_plugins: Vec<SyntaxPluginSpec>,
     /// 是否启用 LSP。
     pub lsp_enabled: bool,
     /// LSP 服务器命令；空时使用 rust-analyzer。
@@ -84,6 +90,7 @@ impl Default for Settings {
             background_opacity: 0.88,
             theme: ELY_DARK.to_string(),
             custom_themes: Vec::new(),
+            syntax_plugins: Vec::new(),
             lsp_enabled: true,
             lsp_command: "rust-analyzer".to_string(),
             cursor_trail: true,
@@ -125,6 +132,17 @@ impl Settings {
         self.editor_font_px = nearest(self.editor_font_px, &EDITOR_FONT_SIZES);
         self.ui_font_px = nearest(self.ui_font_px, &UI_FONT_SIZES);
         self.background_opacity = self.background_opacity.clamp(0.2, 1.0);
+        let mut user_ids = std::collections::HashSet::new();
+        self.syntax_plugins
+            .iter_mut()
+            .for_each(SyntaxPluginSpec::normalize);
+        self.syntax_plugins.retain(|plugin| {
+            plugin.validate().is_ok()
+                && !official_specs()
+                    .iter()
+                    .any(|official| official.id == plugin.id)
+                && user_ids.insert(plugin.id.clone())
+        });
     }
 }
 
@@ -144,7 +162,9 @@ pub fn load() -> Settings {
             return Settings::default();
         }
     };
-    match serde_json::from_str::<Settings>(&text) {
+    // PowerShell 的旧版 `-Encoding utf8` 和记事本会写 UTF-8 BOM；serde 不认它。
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    match serde_json::from_str::<Settings>(text) {
         Ok(mut settings) => {
             settings.normalize();
             settings

@@ -3,10 +3,12 @@
 
 mod app;
 mod files;
+mod git;
 mod lsp;
 mod search;
 mod settings;
 mod symbols;
+mod syntax_plugins;
 mod theme_presets;
 
 use std::path::PathBuf;

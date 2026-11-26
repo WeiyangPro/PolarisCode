@@ -74,6 +74,28 @@ impl FileTree {
         }
     }
 
+    /// 展开一个文件夹；文件、根目录外或已经展开的路径不做变化。
+    pub fn expand(&mut self, path: &Path) {
+        if path.starts_with(&self.root) && path.is_dir() {
+            self.expanded.insert(path.to_path_buf());
+        }
+    }
+
+    /// 文件夹重命名后，把展开状态里的旧前缀改成新前缀。
+    pub fn rename_prefix(&mut self, from: &Path, to: &Path) {
+        let mut next = BTreeSet::new();
+        for path in std::mem::take(&mut self.expanded) {
+            if path == from || path.starts_with(from) {
+                let suffix = path.strip_prefix(from).unwrap_or(Path::new(""));
+                next.insert(to.join(suffix));
+            } else {
+                next.insert(path);
+            }
+        }
+        self.expanded = next;
+        self.cache.clear();
+    }
+
     /// 下次请求行时重新读取所有文件夹，并保持仍然存在的
     /// 文件夹为展开状态。
     pub fn refresh(&mut self) {
@@ -378,6 +400,18 @@ mod tests {
         assert!(files.contains(&"src/nested/lib.rs".to_string()));
         assert!(files.contains(&"README.md".to_string()));
         assert!(!files.iter().any(|file| file.starts_with("target/")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_renamed_folder_keeps_its_expansion() {
+        let dir = scratch("tree-rename");
+        std::fs::create_dir_all(dir.join("src")).expect("a folder");
+        let mut tree = FileTree::new(dir.clone());
+        tree.expand(&dir.join("src"));
+        tree.rename_prefix(&dir.join("src"), &dir.join("code"));
+        assert!(!tree.expanded.contains(&dir.join("src")));
+        assert!(tree.expanded.contains(&dir.join("code")));
         std::fs::remove_dir_all(&dir).ok();
     }
 
