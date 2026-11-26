@@ -27,9 +27,9 @@ use gpui::{
 pub enum Panel {
     /// 文件树与 Git 标签页。
     Explorer,
-    /// 临时空白占位，仅用于观察切换滑块的滑动动效，没有任何功能。
+    /// 临时测试入口，用于观察切换滑块的滑动动效，没有任何功能。
     EmptyOne,
-    /// 临时空白占位，仅用于观察切换滑块的滑动动效，没有任何功能。
+    /// 临时测试入口，用于观察切换滑块的滑动动效，没有任何功能。
     EmptyTwo,
 }
 
@@ -58,16 +58,17 @@ impl Panel {
     pub fn label(self) -> &'static str {
         match self {
             Self::Explorer => "资源管理器",
-            Self::EmptyOne => "空白板块 1",
-            Self::EmptyTwo => "空白板块 2",
+            Self::EmptyOne => "测试板块 1",
+            Self::EmptyTwo => "测试板块 2",
         }
     }
 
-    /// 按钮图标；空白占位不绘制图标。
+    /// 按钮图标；两个测试入口用简单几何图形，和真实功能区分。
     pub fn icon(self) -> Option<IconName> {
         match self {
             Self::Explorer => Some(IconName::FileText),
-            Self::EmptyOne | Self::EmptyTwo => None,
+            Self::EmptyOne => Some(IconName::Circle),
+            Self::EmptyTwo => Some(IconName::Square),
         }
     }
 }
@@ -253,8 +254,10 @@ impl RenderOnce for SidebarRail {
         let shadow = cx.theme().elevation(Elevation::Raised);
         let slide = Duration::from_millis(220);
         let stride = px(44.0);
+        let item_height = px(40.0);
         let indicator_height = px(28.0);
-        let offset = (f32::from(stride) - f32::from(indicator_height)) / 2.0;
+        // 滑块相对单个 40 px 按钮垂直居中；44 px 步进只负责相邻按钮的位移。
+        let offset = (f32::from(item_height) - f32::from(indicator_height)) / 2.0;
         let state = window.use_keyed_state("sidebar-panel-indicator", cx, |_, _| Indicator {
             selected: self.selected,
             from: self.selected.index(),
