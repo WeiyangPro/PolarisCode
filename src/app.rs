@@ -25,7 +25,7 @@ use ely_gpui_component::{
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext as _, Context, Entity, FocusHandle,
     Focusable, FontWeight, KeyBinding, MouseButton, Render, SharedString, Subscription, Window,
-    WindowBackgroundAppearance, div, prelude::*, px,
+    WindowBackgroundAppearance, actions, div, prelude::*, px,
 };
 
 use crate::{
@@ -82,7 +82,7 @@ enum OverlayKind {
     Commands,
     Settings,
     OpenFolder,
-    SaveAs { doc: usize, close_after: bool },
+    SaveAs,
     CloseTab(usize),
 }
 
@@ -372,7 +372,7 @@ impl ElyCodeApp {
     ) -> (Subscription, Subscription) {
         let changed = cx.subscribe(editor, |this, editor, event: &EditorEvent, cx| {
             if *event == EditorEvent::Changed {
-                this.document_changed(editor, cx);
+                this.document_changed(&editor, cx);
             }
         });
         let moved = cx.observe(editor, |this, editor, cx| {
@@ -963,9 +963,7 @@ impl ElyCodeApp {
             Overlay::Settings => Some(OverlayKind::Settings),
             Overlay::Prompt(prompt) => Some(match prompt.kind {
                 PromptKind::OpenFolder => OverlayKind::OpenFolder,
-                PromptKind::SaveAs { doc, close_after } => {
-                    OverlayKind::SaveAs { doc, close_after }
-                }
+                PromptKind::SaveAs { .. } => OverlayKind::SaveAs,
             }),
             Overlay::CloseTab(ix) => Some(OverlayKind::CloseTab(*ix)),
         }
@@ -1798,7 +1796,7 @@ impl ElyCodeApp {
             OverlayKind::QuickOpen => self.quick_open_overlay(cx),
             OverlayKind::Commands => self.command_palette_overlay(cx),
             OverlayKind::Settings => self.settings_overlay(cx),
-            OverlayKind::OpenFolder | OverlayKind::SaveAs { .. } => self.prompt_overlay(cx),
+            OverlayKind::OpenFolder | OverlayKind::SaveAs => self.prompt_overlay(cx),
             OverlayKind::CloseTab(ix) => self.close_tab_overlay(ix, cx),
         };
         Some(
