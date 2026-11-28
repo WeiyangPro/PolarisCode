@@ -252,11 +252,7 @@ enum OverlayKind {
     Symbols,
     Completion,
     Hover,
-    OpenFolder,
-    SaveAs,
     GoToLine,
-    BackgroundImage,
-    ImportSyntaxPlugin,
     NewFile,
     NewFolder,
     Rename,
@@ -267,7 +263,7 @@ enum OverlayKind {
     CloseTab(usize),
 }
 
-/// 在窗口上方的小卡片中请求输入的路径。
+/// 在窗口上方的小卡片中请求输入。
 struct Prompt {
     kind: PromptKind,
     input: Entity<TextInput>,
@@ -424,14 +420,10 @@ impl FindUi {
     }
 }
 
-/// 提示框所请求路径的用途。
+/// 提示框所请求内容的用途。
 #[derive(Clone)]
 enum PromptKind {
-    OpenFolder,
-    SaveAs { doc: usize, close_after: bool },
     GoToLine,
-    BackgroundImage,
-    ImportSyntaxPlugin,
     NewFile { parent: PathBuf },
     NewFolder { parent: PathBuf },
     Rename { path: PathBuf },
@@ -756,21 +748,37 @@ impl ElyCodeApp {
     // 文件与文档
     // ---------------------------------------------------------------------
 
-    /// 清空项目级服务状态；切换工作区和退出当前环境共用。
-    fn reset_project_services(&mut self) {
-        self.git = None;
-        self.git_root = None;
-        self._git_observed = None;
-        self._git_acted = None;
-        self.project_symbols = None;
+    /// 停止语言服务并清掉所有诊断；重启、禁用、切换项目和退出共用。
+    fn stop_lsp(&mut self) {
         self.lsp = None;
         self.lsp_initialized = false;
-        self.lsp_failed = false;
         self.lsp_pending.clear();
         self.lsp_generation += 1;
-        self.lsp_problems.clear();
         self.completion = None;
         self.hover = None;
+        if self.overlay_is_lsp_panel() {
+            self.overlay = Overlay::None;
+        }
+    }
+
+    /// 清除诊断，包括已经打开但不在当前问题表里的编辑器。
+    fn clear_lsp_diagnostics(&mut self, cx: &mut Context<Self>) {
+        self.lsp_problems.clear();
+        let editors: Vec<_> = self.docs.iter().map(|doc| doc.editor.clone()).collect();
+        for editor in editors {
+            editor.update(cx, |editor, cx| editor.set_diagnostics(Vec::new(), cx));
+        }
+    }
+
+    /// 把语言服务恢复到未启动状态，并清除所有诊断。
+    fn reset_lsp_state(&mut self, cx: &mut Context<Self>) {
+        self.stop_lsp();
+        self.clear_lsp_diagnostics(cx);
+        self.lsp_failed = false;
+    }
+
+    /// 终止正在进行的搜索并清掉结果。
+    fn reset_search_results(&mut self) {
         if let Some(search) = &mut self.search {
             search.generation += 1;
             search.results.clear();
@@ -778,6 +786,17 @@ impl ElyCodeApp {
             search.truncated = false;
             search.searching = false;
         }
+    }
+
+    /// 清空项目级服务状态；切换工作区和退出当前环境共用。
+    fn reset_project_services(&mut self, cx: &mut Context<Self>) {
+        self.git = None;
+        self.git_root = None;
+        self._git_observed = None;
+        self._git_acted = None;
+        self.project_symbols = None;
+        self.reset_lsp_state(cx);
+        self.reset_search_results();
     }
 
     fn load_workspace(&mut self, root: PathBuf, quiet: bool, cx: &mut Context<Self>) {
@@ -796,12 +815,11 @@ impl ElyCodeApp {
             .collect();
         self.tree = Some(FileTree::new(root.clone()));
         self.settings.last_folder = Some(root.to_string_lossy().to_string());
-        self.remember_project(&root, true);
-        self.settings.last_project = Some(new_project_record(&root, true));
+        self.settings.last_project = Some(self.remember_project(&root, true));
         self.settings.sidebar = true;
         let name = folder_name(&root);
         self.workspace = Some(root);
-        self.reset_project_services();
+        self.reset_project_services(cx);
         self.persist();
         if !quiet {
             self.set_notice(format!("已打开 {name}"), false, cx);
@@ -1516,7 +1534,7 @@ impl ElyCodeApp {
     }
 
     /// 统一清空运行时编辑环境；不修改持久化的上次工作目标。
-    fn clear_open_environment(&mut self) {
+    fn clear_open_environment(&mut self, cx: &mut Context<Self>) {
         let open_paths: Vec<PathBuf> = self
             .docs
             .iter()
@@ -1535,12 +1553,12 @@ impl ElyCodeApp {
         self.workspace = None;
         self.tree = None;
         self.files.clear();
-        self.reset_project_services();
+        self.reset_project_services(cx);
     }
 
     /// 关闭所有标签和目录，回到编辑器未打开任何项目的状态。
     fn exit_project(&mut self, cx: &mut Context<Self>) {
-        self.clear_open_environment();
+        self.clear_open_environment(cx);
         self.settings.last_project = None;
         self.settings.last_folder = None;
         self.settings.session = EditorSession::default();
@@ -1624,7 +1642,7 @@ impl ElyCodeApp {
                     tree.expand(&parent);
                 }
                 self.refresh_index();
-                self.pending_open_path = Some(path.clone());
+                self.queue_open(path.clone(), cx);
                 self.refresh_git(cx);
                 self.set_notice(format!("已新建 {}", path.display()), false, cx);
             }
@@ -1771,13 +1789,7 @@ impl ElyCodeApp {
         self.lsp_pending.clear();
         self.completion = None;
         self.hover = None;
-        if let Some(search) = &mut self.search {
-            search.generation += 1;
-            search.results.clear();
-            search.hits = 0;
-            search.truncated = false;
-            search.searching = false;
-        }
+        self.reset_search_results();
         if let Some(background) = &self.settings.background_image {
             let path = PathBuf::from(background);
             if path.starts_with(old) {
@@ -1977,19 +1989,19 @@ impl ElyCodeApp {
         cx.notify();
     }
 
-    fn save_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_active(&mut self, cx: &mut Context<Self>) {
         match self.active {
             Some(ix) if self.docs[ix].path.is_some() => {
                 self.save_doc(ix, cx);
             }
-            Some(ix) => self.save_as_prompt(ix, false, window, cx),
+            Some(ix) => self.save_as_dialog(ix, false, cx),
             None => self.set_notice("没有打开的文件", false, cx),
         }
     }
 
-    fn save_as_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn save_as_active(&mut self, cx: &mut Context<Self>) {
         match self.active {
-            Some(ix) => self.save_as_prompt(ix, false, window, cx),
+            Some(ix) => self.save_as_dialog(ix, false, cx),
             None => self.set_notice("没有打开的文件", false, cx),
         }
     }
@@ -2025,38 +2037,49 @@ impl ElyCodeApp {
         }
     }
 
-    fn save_as_prompt(
-        &mut self,
-        ix: usize,
-        close_after: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let initial = self
-            .docs
-            .get(ix)
-            .and_then(|doc| doc.path.as_ref())
-            .map(|path| path.to_string_lossy().to_string())
-            .or_else(|| {
-                self.workspace
-                    .as_ref()
-                    .map(|root| root.join("untitled.txt").to_string_lossy().to_string())
-                    .or_else(|| {
-                        std::env::current_dir()
-                            .ok()
-                            .map(|dir| dir.join("untitled.txt").to_string_lossy().to_string())
-                    })
-            })
-            .unwrap_or_default();
-        self.open_prompt(
-            PromptKind::SaveAs {
-                doc: ix,
-                close_after,
-            },
-            initial,
-            "文件路径",
-            window,
+    /// 用系统“另存为”对话框保存文档；保存和关闭共用同一个回调。
+    fn save_as_dialog(&mut self, ix: usize, close_after: bool, cx: &mut Context<Self>) {
+        if ix >= self.docs.len() {
+            return;
+        }
+        let doc_id = self.docs[ix].id.clone();
+        let existing = self.docs[ix].path.clone();
+        let (directory, name) = if let Some(path) = existing {
+            let directory = path
+                .parent()
+                .filter(|parent| parent.is_dir())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.start_directory());
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_else(|| Self::DEFAULT_NEW_FILE_NAME.to_string());
+            (directory, name)
+        } else {
+            (
+                self.start_directory(),
+                Self::DEFAULT_NEW_FILE_NAME.to_string(),
+            )
+        };
+        self.pick_new_path(
             cx,
+            directory,
+            name,
+            "保存对话框",
+            move |this, path, cx| {
+                let Some(ix) = this.docs.iter().position(|doc| doc.id == doc_id) else {
+                    this.set_notice("标签页已关闭，无法保存", true, cx);
+                    return;
+                };
+                match this.write_doc_as(ix, path, cx) {
+                    Ok(()) => {
+                        if close_after {
+                            this.close_now(ix, None, cx);
+                        }
+                    }
+                    Err(error) => this.set_notice(error, true, cx),
+                }
+            },
         );
     }
 
@@ -2071,7 +2094,7 @@ impl ElyCodeApp {
                 self.close_now(ix, Some(window), cx);
             }
         } else {
-            self.save_as_prompt(ix, true, window, cx);
+            self.save_as_dialog(ix, true, cx);
         }
     }
 
@@ -2167,72 +2190,12 @@ impl ElyCodeApp {
         cx.notify();
     }
 
-    fn open_folder_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let initial = self
-            .workspace
-            .as_ref()
-            .map(|root| root.to_string_lossy().to_string())
-            .or_else(|| self.settings.last_folder.clone())
-            .unwrap_or_default();
-        self.open_prompt(PromptKind::OpenFolder, initial, "文件夹路径", window, cx);
-    }
+    /// 新文件默认名；创建和另存为共用，避免两个入口显示不同名字。
+    const DEFAULT_NEW_FILE_NAME: &str = "未命名.txt";
 
-    /// 用系统对话框选择一个独立文件；不把它的父目录当成新项目。
-    fn choose_file(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("打开文件".into()),
-        });
-        cx.spawn(async move |this, cx| match receiver.await {
-            Ok(Ok(Some(paths))) => {
-                if let Some(path) = paths.into_iter().next() {
-                    let _ = this.update(cx, |this, cx| {
-                        this.pending_open_path = Some(path);
-                        this.settings.sidebar = true;
-                        cx.notify();
-                    });
-                }
-            }
-            Ok(Err(error)) => {
-                let _ = this.update(cx, |this, cx| {
-                    this.set_notice(format!("无法打开文件选择器：{error}"), true, cx);
-                });
-            }
-            _ => {}
-        })
-        .detach();
-    }
-
-    /// 用系统对话框选择文件夹。
-    fn choose_folder(&mut self, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("打开文件夹".into()),
-        });
-        cx.spawn(async move |this, cx| match receiver.await {
-            Ok(Ok(Some(paths))) => {
-                if let Some(path) = paths.into_iter().next() {
-                    let _ = this.update(cx, |this, cx| this.load_workspace(path, false, cx));
-                }
-            }
-            Ok(Err(error)) => {
-                let _ = this.update(cx, |this, cx| {
-                    this.set_notice(format!("无法打开文件夹选择器：{error}"), true, cx);
-                });
-            }
-            _ => {}
-        })
-        .detach();
-    }
-
-    /// 用系统“另存为”对话框创建一个文本文件，创建后打开并加入最近项目。
-    fn create_text_file(&mut self, cx: &mut Context<Self>) {
-        let directory = self
-            .workspace
+    /// 选择一个可用的起始目录，优先工作区，其次上次文件夹，最后进程目录。
+    fn start_directory(&self) -> PathBuf {
+        self.workspace
             .clone()
             .or_else(|| {
                 self.settings
@@ -2242,34 +2205,117 @@ impl ElyCodeApp {
                     .filter(|path| path.is_dir())
             })
             .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_default();
-        let receiver = cx.prompt_for_new_path(&directory, Some("未命名.txt"));
+            .unwrap_or_default()
+    }
+
+    /// 在下一帧打开路径并展开侧栏；原生选择器和新建文件共用。
+    fn queue_open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.pending_open_path = Some(path);
+        self.settings.sidebar = true;
+        cx.notify();
+    }
+
+    /// 打开系统路径选择器。所有原生文件/文件夹入口都走这里，统一取消和错误处理。
+    fn pick_path(
+        &mut self,
+        cx: &mut Context<Self>,
+        files: bool,
+        directories: bool,
+        prompt: &'static str,
+        failure: &'static str,
+        on_pick: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files,
+            directories,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
         cx.spawn(async move |this, cx| match receiver.await {
-            Ok(Ok(Some(path))) => {
-                let result = if path.exists() {
-                    Ok(())
-                } else {
-                    std::fs::write(&path, "").map_err(|error| error.to_string())
-                };
-                let _ = this.update(cx, |this, cx| match result {
-                    Ok(()) => {
-                        this.pending_open_path = Some(path);
-                        this.settings.sidebar = true;
-                        cx.notify();
-                    }
-                    Err(error) => {
-                        this.set_notice(format!("无法创建 {}：{error}", path.display()), true, cx)
-                    }
-                });
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, move |this, cx| on_pick(this, path, cx));
+                }
             }
             Ok(Err(error)) => {
                 let _ = this.update(cx, |this, cx| {
-                    this.set_notice(format!("无法打开保存对话框：{error}"), true, cx);
+                    this.set_notice(format!("无法打开{failure}：{error}"), true, cx);
                 });
             }
             _ => {}
         })
         .detach();
+    }
+
+    /// 打开系统“另存为”对话框。保存和创建文本文件共用这一实现。
+    fn pick_new_path(
+        &mut self,
+        cx: &mut Context<Self>,
+        directory: PathBuf,
+        suggested_name: String,
+        failure: &'static str,
+        on_pick: impl FnOnce(&mut Self, PathBuf, &mut Context<Self>) + 'static,
+    ) {
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested_name));
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(path))) => {
+                let _ = this.update(cx, move |this, cx| on_pick(this, path, cx));
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_notice(format!("无法打开{failure}：{error}"), true, cx);
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    /// 用系统对话框选择一个独立文件；不把它的父目录当成新项目。
+    fn choose_file(&mut self, cx: &mut Context<Self>) {
+        self.pick_path(
+            cx,
+            true,
+            false,
+            "打开文件",
+            "文件选择器",
+            |this, path, cx| this.queue_open(path, cx),
+        );
+    }
+
+    /// 用系统对话框选择文件夹。
+    fn choose_folder(&mut self, cx: &mut Context<Self>) {
+        self.pick_path(
+            cx,
+            false,
+            true,
+            "打开文件夹",
+            "文件夹选择器",
+            |this, path, cx| this.load_workspace(path, false, cx),
+        );
+    }
+
+    /// 用系统“另存为”对话框创建一个文本文件，创建后打开并加入最近项目。
+    fn create_text_file(&mut self, cx: &mut Context<Self>) {
+        self.pick_new_path(
+            cx,
+            self.start_directory(),
+            Self::DEFAULT_NEW_FILE_NAME.to_string(),
+            "保存对话框",
+            |this, path, cx| {
+                let result = if path.exists() {
+                    Ok(())
+                } else {
+                    std::fs::write(&path, "").map_err(|error| error.to_string())
+                };
+                match result {
+                    Ok(()) => this.queue_open(path, cx),
+                    Err(error) => {
+                        this.set_notice(format!("无法创建 {}：{error}", path.display()), true, cx)
+                    }
+                }
+            },
+        );
     }
 
     fn submit_prompt(&mut self, text: String, cx: &mut Context<Self>) {
@@ -2283,48 +2329,9 @@ impl ElyCodeApp {
         };
         let kind = prompt.kind;
         match kind {
-            PromptKind::OpenFolder => {
-                self.overlay = Overlay::None;
-                match files::resolve(self.workspace.as_deref(), &text) {
-                    Ok(path) if path.is_dir() => self.load_workspace(path, false, cx),
-                    Ok(path) => self.set_notice(format!("{} 不是文件夹", path.display()), true, cx),
-                    Err(error) => self.set_notice(error, true, cx),
-                }
-            }
-            PromptKind::SaveAs { doc, close_after } => {
-                self.overlay = Overlay::None;
-                match files::resolve(self.workspace.as_deref(), &text) {
-                    Ok(path) => match self.write_doc_as(doc, path, cx) {
-                        Ok(()) => {
-                            if close_after {
-                                self.close_now(doc, None, cx);
-                            }
-                        }
-                        Err(error) => self.set_notice(error, true, cx),
-                    },
-                    Err(error) => self.set_notice(error, true, cx),
-                }
-            }
             PromptKind::GoToLine => {
                 self.overlay = Overlay::None;
                 self.jump_to_line(&text, cx);
-            }
-            PromptKind::BackgroundImage => {
-                self.overlay = Overlay::None;
-                match files::resolve(self.workspace.as_deref(), &text) {
-                    Ok(path) if path.is_file() => {
-                        self.set_wallpaper_path(Some(path), cx);
-                        self.set_notice("已设置背景图片", false, cx);
-                    }
-                    Ok(path) => {
-                        self.set_notice(format!("{} 不是图片文件", path.display()), true, cx)
-                    }
-                    Err(error) => self.set_notice(error, true, cx),
-                }
-            }
-            PromptKind::ImportSyntaxPlugin => {
-                self.overlay = Overlay::None;
-                self.import_syntax_plugin(&text, cx);
             }
             PromptKind::NewFile { parent } => {
                 self.overlay = Overlay::None;
@@ -2402,13 +2409,14 @@ impl ElyCodeApp {
     }
 
     /// 记录打开过的目录/文件，供侧边栏“最近项目”使用；只改记录，不碰磁盘。
-    fn remember_project(&mut self, path: &Path, is_dir: bool) {
+    fn remember_project(&mut self, path: &Path, is_dir: bool) -> RecentProject {
         let project = new_project_record(path, is_dir);
         self.settings
             .recent_projects
             .retain(|recent| recent.path != project.path);
-        self.settings.recent_projects.insert(0, project);
+        self.settings.recent_projects.insert(0, project.clone());
         self.settings.recent_projects.truncate(50);
+        project
     }
 
     /// 更新一条已有记录的最近打开时间，不新增记录。
@@ -2432,8 +2440,7 @@ impl ElyCodeApp {
         if self.suppress_project_history || self.workspace.is_some() {
             return;
         }
-        self.remember_project(path, false);
-        self.settings.last_project = Some(new_project_record(path, false));
+        self.settings.last_project = Some(self.remember_project(path, false));
     }
 
     /// 保存当前标签页顺序与活动文件，供下次启动时恢复编辑进度。
@@ -2593,17 +2600,6 @@ impl ElyCodeApp {
         cx.notify();
     }
 
-    /// 设置或清除背景图片，并同步窗口透明模式。
-    fn set_background_image(
-        &mut self,
-        path: Option<PathBuf>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.set_wallpaper_path(path, cx);
-        self.apply_window_backgrounds(Some(window), cx);
-    }
-
     /// 背景图片层；没有设置或文件不存在时不画。
     fn wallpaper(&self) -> Option<AnyElement> {
         let path = self.settings.background_image.as_ref()?;
@@ -2682,27 +2678,7 @@ impl ElyCodeApp {
     fn set_lsp_enabled(&mut self, on: bool, cx: &mut Context<Self>) {
         self.settings.lsp_enabled = on;
         if !on {
-            self.lsp = None;
-            self.lsp_initialized = false;
-            self.lsp_pending.clear();
-            self.lsp_generation += 1;
-            let paths: Vec<PathBuf> = self.lsp_problems.keys().cloned().collect();
-            for path in &paths {
-                if let Some(ix) = self
-                    .docs
-                    .iter()
-                    .position(|doc| doc.path.as_deref() == Some(path.as_path()))
-                {
-                    let editor = self.docs[ix].editor.clone();
-                    editor.update(cx, |editor, cx| editor.set_diagnostics(Vec::new(), cx));
-                }
-            }
-            self.lsp_problems.clear();
-            self.completion = None;
-            self.hover = None;
-            if self.overlay_is_lsp_panel() {
-                self.overlay = Overlay::None;
-            }
+            self.reset_lsp_state(cx);
         }
         self.persist();
         cx.notify();
@@ -3532,17 +3508,8 @@ impl ElyCodeApp {
 
     /// 重启语言服务器。
     fn restart_lsp(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.lsp = None;
-        self.lsp_initialized = false;
-        self.lsp_failed = false;
-        self.lsp_pending.clear();
-        self.lsp_generation += 1;
-        self.completion = None;
-        self.hover = None;
+        self.reset_lsp_state(cx);
         self.pending_lsp_open = None;
-        if self.overlay_is_lsp_panel() {
-            self.overlay = Overlay::None;
-        }
         if self.ensure_lsp(cx) {
             self.set_notice("语言服务器已重启", false, cx);
         }
@@ -3639,30 +3606,12 @@ impl ElyCodeApp {
     /// 语言服务器退出后清掉诊断与会话。
     fn lsp_stopped(&mut self, cx: &mut Context<Self>) {
         let was_initialized = self.lsp_initialized;
-        self.lsp = None;
-        self.lsp_initialized = false;
-        self.lsp_pending.clear();
+        self.stop_lsp();
         // 没握手就退出的，多半是找不到 rust-analyzer；先不再自动重试，避免每次打开文件都弹提示。
         if !was_initialized {
             self.lsp_failed = true;
         }
-        let paths: Vec<PathBuf> = self.lsp_problems.keys().cloned().collect();
-        for path in &paths {
-            if let Some(ix) = self
-                .docs
-                .iter()
-                .position(|doc| doc.path.as_deref() == Some(path.as_path()))
-            {
-                let editor = self.docs[ix].editor.clone();
-                editor.update(cx, |editor, cx| editor.set_diagnostics(Vec::new(), cx));
-            }
-        }
-        self.lsp_problems.clear();
-        self.completion = None;
-        self.hover = None;
-        if self.overlay_is_lsp_panel() {
-            self.overlay = Overlay::None;
-        }
+        self.clear_lsp_diagnostics(cx);
         self.set_notice("语言服务器已退出，语法诊断已清除", true, cx);
     }
 
@@ -4663,9 +4612,10 @@ impl ElyCodeApp {
     fn run_command(&mut self, value: &SharedString, window: &mut Window, cx: &mut Context<Self>) {
         match value.as_ref() {
             "file.new" => self.new_file(window, cx),
-            "file.open_folder" => self.open_folder_prompt(window, cx),
-            "file.save" => self.save_active(window, cx),
-            "file.save_as" => self.save_as_active(window, cx),
+            "file.open_file" => self.choose_file(cx),
+            "file.open_folder" => self.choose_folder(cx),
+            "file.save" => self.save_active(cx),
+            "file.save_as" => self.save_as_active(cx),
             "file.close" => {
                 if let Some(ix) = self.active {
                     self.request_close(ix, window, cx);
@@ -4705,11 +4655,7 @@ impl ElyCodeApp {
             Overlay::Completion => Some(OverlayKind::Completion),
             Overlay::Hover => Some(OverlayKind::Hover),
             Overlay::Prompt(prompt) => Some(match &prompt.kind {
-                PromptKind::OpenFolder => OverlayKind::OpenFolder,
-                PromptKind::SaveAs { .. } => OverlayKind::SaveAs,
                 PromptKind::GoToLine => OverlayKind::GoToLine,
-                PromptKind::BackgroundImage => OverlayKind::BackgroundImage,
-                PromptKind::ImportSyntaxPlugin => OverlayKind::ImportSyntaxPlugin,
                 PromptKind::NewFile { .. } => OverlayKind::NewFile,
                 PromptKind::NewFolder { .. } => OverlayKind::NewFolder,
                 PromptKind::Rename { .. } => OverlayKind::Rename,
@@ -5109,7 +5055,10 @@ impl ElyCodeApp {
         let radius = cx.theme().radius(Radius::Md);
         let this = cx.entity();
         let hover = colors.hover;
-        let action = |icon: IconName, label: &'static str, primary: bool| {
+        let action = |icon: IconName,
+                      label: &'static str,
+                      primary: bool,
+                      run: fn(&mut Self, &mut Context<Self>)| {
             let this = this.clone();
             div()
                 .id(SharedString::from(format!("explorer-empty-{label}")))
@@ -5137,11 +5086,7 @@ impl ElyCodeApp {
                 .hover(move |style| style.bg(hover))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| match label {
-                        "打开文件" => this.choose_file(cx),
-                        "打开文件夹" => this.choose_folder(cx),
-                        _ => this.create_text_file(cx),
-                    });
+                    let _ = this.update(cx, |this, cx| run(this, cx));
                 })
                 .child(Icon::new(icon).size(IconSize::Sm).color(if primary {
                     colors.accent
@@ -5188,18 +5133,33 @@ impl ElyCodeApp {
                                 div()
                                     .text_size(text_sm)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("未打开项目"),
+                                    .child("未打开文件夹"),
                             )
                             .child(
                                 div()
                                     .text_size(text_xs)
                                     .text_color(colors.fg_subtle)
-                                    .child("打开文件、文件夹，或创建一个新的文本文件。"),
+                                    .child("打开文件、文件夹，或新建一个文本文件。"),
                             ),
                     )
-                    .child(action(IconName::FileText, "打开文件", true))
-                    .child(action(IconName::FolderOpen, "打开文件夹", true))
-                    .child(action(IconName::FilePlus, "创建文本文件", false))
+                    .child(action(
+                        IconName::FileText,
+                        "打开文件…",
+                        false,
+                        Self::choose_file,
+                    ))
+                    .child(action(
+                        IconName::FolderOpen,
+                        "打开文件夹…",
+                        true,
+                        Self::choose_folder,
+                    ))
+                    .child(action(
+                        IconName::FilePlus,
+                        "新建文本文件…",
+                        false,
+                        Self::create_text_file,
+                    ))
                     .child(
                         div()
                             .pt_2()
@@ -5212,9 +5172,9 @@ impl ElyCodeApp {
     }
 
     fn explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        if self.workspace.is_none() {
+        let Some(root) = self.workspace.clone() else {
             return self.explorer_empty(cx);
-        }
+        };
         let colors = cx.theme().colors.clone();
         let control_height = cx.theme().control_height(ControlSize::Lg);
         let text_xs = cx.theme().text_size(TextSize::Xs);
@@ -5272,8 +5232,8 @@ impl ElyCodeApp {
                     IconButton::new("explorer-open", IconName::FolderOpen)
                         .size(ControlSize::Sm)
                         .tooltip("打开文件夹")
-                        .on_click(move |_, window, cx| {
-                            let _ = this.update(cx, |this, cx| this.open_folder_prompt(window, cx));
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.choose_folder(cx));
                         })
                 };
                 let new_folder = {
@@ -5484,7 +5444,7 @@ impl ElyCodeApp {
             })
             .collect();
 
-        let files_body = if let Some(root) = self.workspace.clone() {
+        let files_body = {
             let this = this.clone();
             div()
                 .id("explorer-scroll")
@@ -5502,32 +5462,6 @@ impl ElyCodeApp {
                     });
                 })
                 .children(tree_rows)
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .px_4()
-                .child(
-                    div()
-                        .text_size(text_sm)
-                        .text_color(colors.fg_subtle)
-                        .child("未打开文件夹"),
-                )
-                .child({
-                    let this = this.clone();
-                    Button::new("explorer-open-folder", "打开文件夹")
-                        .size(ControlSize::Sm)
-                        .variant(ButtonVariant::Secondary)
-                        .on_click(move |_, window, cx| {
-                            let _ = this.update(cx, |this, cx| this.open_folder_prompt(window, cx));
-                        })
-                })
                 .into_any_element()
         };
         let body = match self.explorer_tab {
@@ -5752,12 +5686,20 @@ impl ElyCodeApp {
             .map(|root| folder_name(root))
             .unwrap_or_else(|| "未打开文件夹".to_string());
         let this = cx.entity();
+        let open_file = {
+            let this = this.clone();
+            Button::new("welcome-open-file", "打开文件…")
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.choose_file(cx));
+                })
+        };
         let open = {
             let this = this.clone();
-            Button::new("welcome-open", "打开文件夹")
+            Button::new("welcome-open", "打开文件夹…")
                 .variant(ButtonVariant::Primary)
-                .on_click(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.open_folder_prompt(window, cx));
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.choose_folder(cx));
                 })
         };
         let new_file = {
@@ -5776,10 +5718,14 @@ impl ElyCodeApp {
                     let _ = this.update(cx, |this, cx| this.open_commands(cx));
                 })
         };
-        let recent = self.settings.last_folder.clone().and_then(|folder| {
-            let path = PathBuf::from(&folder);
-            path.is_dir().then_some((path, folder))
-        });
+        let recent = if self.workspace.is_none() {
+            self.settings.last_folder.clone().and_then(|folder| {
+                let path = PathBuf::from(&folder);
+                path.is_dir().then_some((path, folder))
+            })
+        } else {
+            None
+        };
         let recent = recent.map(|(path, _label)| {
             let this = this.clone();
             let folder = path.display().to_string();
@@ -5794,10 +5740,11 @@ impl ElyCodeApp {
                     });
                 })
         });
-        let hint_keys = if cfg!(target_os = "macos") {
-            "Cmd+P 快速打开  ·  Cmd+Shift+P 命令面板  ·  Cmd+S 保存"
-        } else {
-            "Ctrl+P 快速打开  ·  Ctrl+Shift+P 命令面板  ·  Ctrl+S 保存"
+        let hint_keys = match (cfg!(target_os = "macos"), self.workspace.is_some()) {
+            (true, true) => "Cmd+P 快速打开  ·  Cmd+N 新建文件  ·  Cmd+Shift+P 命令面板",
+            (true, false) => "Cmd+N 新建文件  ·  Cmd+O 打开文件夹  ·  Cmd+Shift+P 命令面板",
+            (false, true) => "Ctrl+P 快速打开  ·  Ctrl+N 新建文件  ·  Ctrl+Shift+P 命令面板",
+            (false, false) => "Ctrl+N 新建文件  ·  Ctrl+O 打开文件夹  ·  Ctrl+Shift+P 命令面板",
         };
         let background = if self.translucent() {
             colors.bg.opacity(0.72)
@@ -5841,6 +5788,7 @@ impl ElyCodeApp {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(open_file)
                     .child(open)
                     .child(new_file)
                     .child(commands),
@@ -6001,11 +5949,7 @@ impl ElyCodeApp {
             OverlayKind::Hover => self
                 .hover_overlay(cx)
                 .unwrap_or_else(|| div().into_any_element()),
-            OverlayKind::OpenFolder
-            | OverlayKind::SaveAs
-            | OverlayKind::GoToLine
-            | OverlayKind::BackgroundImage
-            | OverlayKind::ImportSyntaxPlugin
+            OverlayKind::GoToLine
             | OverlayKind::NewFile
             | OverlayKind::NewFolder
             | OverlayKind::Rename => self.prompt_overlay(cx),
@@ -6063,12 +6007,13 @@ impl ElyCodeApp {
         .group(
             "文件",
             [
-                Command::new("file.new", "新建文件")
-                    .icon(IconName::FilePlus)
-                    .keys(key("n")),
+                Command::new("file.open_file", "打开文件…").icon(IconName::FileText),
                 Command::new("file.open_folder", "打开文件夹…")
                     .icon(IconName::FolderOpen)
                     .keys(key("o")),
+                Command::new("file.new", "新建文件")
+                    .icon(IconName::FilePlus)
+                    .keys(key("n")),
                 Command::new("file.save", "保存")
                     .icon(IconName::Save)
                     .keys(key("s")),
@@ -6309,37 +6254,44 @@ impl ElyCodeApp {
         .detach();
     }
 
-    /// 打开背景图片路径输入框。
-    fn open_background_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let initial = self.settings.background_image.clone().unwrap_or_default();
-        self.open_prompt(
-            PromptKind::BackgroundImage,
-            initial,
-            "图片文件路径（PNG/JPG/WebP）",
-            window,
+    /// 用系统文件选择器设置背景图片。
+    fn choose_background_image(&mut self, cx: &mut Context<Self>) {
+        self.pick_path(
             cx,
+            true,
+            false,
+            "选择背景图片",
+            "文件选择器",
+            |this, path, cx| {
+                if !path.is_file() {
+                    this.set_notice(format!("{} 不是图片文件", path.display()), true, cx);
+                    return;
+                }
+                this.set_wallpaper_path(Some(path), cx);
+                this.set_notice("已设置背景图片", false, cx);
+            },
         );
     }
 
-    /// 打开语法插件 JSON 路径输入框。
-    fn open_import_syntax_plugin_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_prompt(
-            PromptKind::ImportSyntaxPlugin,
-            String::new(),
-            "语法插件 JSON 路径",
-            window,
+    /// 用系统文件选择器导入用户语法插件。
+    fn choose_syntax_plugin(&mut self, cx: &mut Context<Self>) {
+        self.pick_path(
             cx,
+            true,
+            false,
+            "导入语法插件",
+            "文件选择器",
+            |this, path, cx| this.import_syntax_plugin(&path, cx),
         );
     }
 
     /// 从路径读取用户插件并安装；失败只更新插件窗口提示，不改设置。
-    fn import_syntax_plugin(&mut self, text: &str, cx: &mut Context<Self>) {
+    fn import_syntax_plugin(&mut self, path: &Path, cx: &mut Context<Self>) {
         let result = (|| -> Result<syntax_plugins::SyntaxPluginSpec, String> {
-            let path = files::resolve(self.workspace.as_deref(), text)?;
             if !path.is_file() {
                 return Err(format!("{} 不是文件", path.display()));
             }
-            let text = std::fs::read_to_string(&path)
+            let text = std::fs::read_to_string(path)
                 .map_err(|error| format!("无法读取 {}：{error}", path.display()))?;
             let spec = syntax_plugins::parse_user_plugin(&text)?;
             if syntax_plugins::user_id_exists(&self.settings.syntax_plugins, &spec.id) {
@@ -6630,10 +6582,8 @@ impl ElyCodeApp {
             Button::new("syntax-plugin-import", "导入插件…")
                 .size(ControlSize::Sm)
                 .variant(ButtonVariant::Primary)
-                .on_click(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.open_import_syntax_plugin_prompt(window, cx);
-                    });
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.choose_syntax_plugin(cx));
                 })
         };
         let toolbar = div()
@@ -6965,8 +6915,8 @@ impl ElyCodeApp {
             Button::new("settings-background", "选择图片…")
                 .size(ControlSize::Sm)
                 .variant(ButtonVariant::Secondary)
-                .on_click(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.open_background_prompt(window, cx));
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.choose_background_image(cx));
                 })
         };
         let clear_background = {
@@ -6974,8 +6924,8 @@ impl ElyCodeApp {
             Button::new("settings-background-clear", "清除")
                 .size(ControlSize::Sm)
                 .variant(ButtonVariant::Ghost)
-                .on_click(move |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| this.set_background_image(None, window, cx));
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_wallpaper_path(None, cx));
                 })
         };
         let opacity = {
@@ -7574,17 +7524,7 @@ impl ElyCodeApp {
         let radius = theme.radius(Radius::Xl);
         let text_xs = theme.text_size(TextSize::Xs);
         let (title, hint) = match kind {
-            PromptKind::OpenFolder => ("打开文件夹", "输入本机路径；相对路径按当前文件夹解析。"),
-            PromptKind::SaveAs { .. } => ("另存为", "相对路径按工作区解析；缺少的目录会自动创建。"),
             PromptKind::GoToLine => ("跳转到行", "输入行号，或“行:列”，例如 42 或 42:8。"),
-            PromptKind::BackgroundImage => (
-                "背景图片",
-                "输入图片文件路径，支持 PNG、JPG、WebP 等常见格式。",
-            ),
-            PromptKind::ImportSyntaxPlugin => (
-                "导入语法插件",
-                "输入一个 .json 插件文件路径；导入后立即出现在用户插件中。",
-            ),
             PromptKind::NewFile { .. } => ("新建文件", "输入文件名；文件会创建在所选文件夹内。"),
             PromptKind::NewFolder { .. } => {
                 ("新建文件夹", "输入文件夹名；文件夹会创建在所选文件夹内。")
@@ -8667,14 +8607,10 @@ impl Render for ElyCodeApp {
             .font_family(font)
             .text_size(base)
             .text_color(colors.fg)
-            .on_action(cx.listener(|this, _: &SaveFile, window, cx| this.save_active(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &SaveFileAs, window, cx| this.save_as_active(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &SaveFile, _, cx| this.save_active(cx)))
+            .on_action(cx.listener(|this, _: &SaveFileAs, _, cx| this.save_as_active(cx)))
             .on_action(cx.listener(|this, _: &NewFile, window, cx| this.new_file(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &OpenFolder, window, cx| this.open_folder_prompt(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &OpenFolder, _, cx| this.choose_folder(cx)))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 if let Some(ix) = this.active {
                     this.request_close(ix, window, cx);

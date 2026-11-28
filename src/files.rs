@@ -289,40 +289,11 @@ pub fn read_text(path: &Path) -> Result<String, String> {
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 
-/// 提示文本所指的路径。相对路径从 `root` 解析；未打开工作区时从
-/// 进程所在文件夹解析。`~` 表示用户主目录。
-pub fn resolve(root: Option<&Path>, input: &str) -> Result<PathBuf, String> {
-    let trimmed = input.trim().trim_matches('"').trim();
-    if trimmed.is_empty() {
-        return Err("请输入路径".to_string());
-    }
-    if let Some(rest) = trimmed
-        .strip_prefix("~/")
-        .or_else(|| trimmed.strip_prefix("~\\"))
-    {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .ok_or_else(|| "此系统没有主目录".to_string())?;
-        return Ok(home.join(rest));
-    }
-    let path = PathBuf::from(trimmed);
-    if path.is_absolute() {
-        return Ok(path);
-    }
-    match root {
-        Some(root) => Ok(root.join(path)),
-        None => std::env::current_dir()
-            .map(|dir| dir.join(path))
-            .map_err(|error| format!("当前进程没有工作目录：{error}")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{FileTree, read_text, relative_path, resolve, scan_files};
+    use super::{FileTree, read_text, relative_path, scan_files};
 
     fn scratch(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!("elycode-{name}-{}", std::process::id()));
@@ -345,24 +316,6 @@ mod tests {
         let shown = relative_path(root, &path);
         assert!(!shown.starts_with("workspace"));
         assert!(shown.contains("notes.txt"));
-    }
-
-    #[test]
-    fn a_relative_prompt_resolves_from_the_workspace() {
-        let root = Path::new("workspace");
-        assert_eq!(
-            resolve(Some(root), "src/lib.rs").expect("a path"),
-            root.join("src").join("lib.rs")
-        );
-        assert_eq!(
-            resolve(Some(root), "  \"src/lib.rs\"  ").expect("a path"),
-            root.join("src").join("lib.rs")
-        );
-    }
-
-    #[test]
-    fn an_empty_prompt_names_no_path() {
-        assert!(resolve(Some(Path::new("workspace")), "   ").is_err());
     }
 
     #[test]
