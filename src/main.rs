@@ -7,6 +7,7 @@ mod git;
 mod lsp;
 mod monitor;
 mod remote;
+mod remote_policy;
 mod remote_window;
 mod search;
 mod settings;

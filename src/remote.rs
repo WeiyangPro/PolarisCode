@@ -9,7 +9,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_channel::{Receiver, Sender};
@@ -20,7 +20,10 @@ use russh::{
 use russh_sftp::client::{Config as SftpConfig, SftpSession};
 use serde::{Deserialize, Serialize};
 
-use crate::monitor::{self, MonitorError, RawMetrics};
+use crate::{
+    monitor::{self, MonitorError, RawMetrics},
+    remote_policy::{KEEPALIVE_INACTIVITY, KEEPALIVE_INTERVAL, KEEPALIVE_MAX_MISSES, RemotePolicy},
+};
 
 /// 远程文本文件的大小上限，与本地编辑器一致。
 pub const MAX_REMOTE_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -687,6 +690,27 @@ pub enum RemoteEvent {
         /// 采集结果。
         result: Result<RawMetrics, MonitorError>,
     },
+    /// 已建立的连接断开。
+    Disconnected {
+        /// 断开原因。
+        message: String,
+    },
+    /// 正在按策略等待并重连。
+    Reconnecting {
+        /// 当前第几次重连。
+        attempt: u32,
+        /// 最大重连次数；None 表示无限。
+        max: Option<u32>,
+        /// 本次等待秒数。
+        interval_secs: u64,
+        /// 上一次断开原因。
+        message: String,
+    },
+    /// 自动重连已停止。
+    ReconnectFailed {
+        /// 失败原因。
+        message: String,
+    },
 }
 
 /// 文件窗口持有的后台通道句柄。
@@ -716,6 +740,7 @@ impl RemoteSession {
         connection: RemoteConnection,
         key_path: Option<PathBuf>,
         credentials: RemoteCredentials,
+        policy: RemotePolicy,
     ) -> Result<(Self, RemoteEvents), String> {
         let (request_tx, request_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
@@ -736,6 +761,7 @@ impl RemoteSession {
                     connection,
                     key_path,
                     credentials,
+                    policy,
                     request_rx,
                     event_tx,
                 ));
@@ -819,6 +845,7 @@ pub fn probe_async(
     connection: RemoteConnection,
     key_path: Option<PathBuf>,
     credentials: RemoteCredentials,
+    policy: RemotePolicy,
 ) -> Result<Receiver<Result<String, String>>, String> {
     let (sender, receiver) = async_channel::bounded(1);
     std::thread::Builder::new()
@@ -834,7 +861,7 @@ pub fn probe_async(
                     return;
                 }
             };
-            let result = runtime.block_on(probe(connection, key_path, credentials));
+            let result = runtime.block_on(probe(connection, key_path, credentials, policy));
             let _ = sender.send_blocking(result);
         })
         .map_err(|error| format!("无法启动连接测试线程：{error}"))?;
@@ -846,8 +873,10 @@ pub async fn probe(
     connection: RemoteConnection,
     key_path: Option<PathBuf>,
     credentials: RemoteCredentials,
+    policy: RemotePolicy,
 ) -> Result<String, String> {
-    let (path, _handle, _sftp) = connect(&connection, key_path.as_deref(), &credentials).await?;
+    let (path, _handle, _sftp) =
+        connect(&connection, key_path.as_deref(), &credentials, policy, None).await?;
     Ok(path)
 }
 
@@ -893,10 +922,21 @@ impl client::Handler for Handler {
     }
 }
 
+fn russh_config(policy: RemotePolicy) -> client::Config {
+    client::Config {
+        inactivity_timeout: policy.keepalive.then_some(KEEPALIVE_INACTIVITY),
+        keepalive_interval: policy.keepalive.then_some(KEEPALIVE_INTERVAL),
+        keepalive_max: KEEPALIVE_MAX_MISSES,
+        ..Default::default()
+    }
+}
+
 async fn connect(
     connection: &RemoteConnection,
     key_path: Option<&Path>,
     credentials: &RemoteCredentials,
+    policy: RemotePolicy,
+    start_dir: Option<&str>,
 ) -> Result<(String, Handle<Handler>, SftpSession), String> {
     let known_hosts = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -907,12 +947,7 @@ async fn connect(
         port: connection.port,
         known_hosts,
     };
-    let config = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(90)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        ..Default::default()
-    });
+    let config = Arc::new(russh_config(policy));
     let mut handle = tokio::time::timeout(
         CONNECT_TIMEOUT,
         client::connect(config, (connection.host.as_str(), connection.port), handler),
@@ -999,7 +1034,10 @@ async fn connect(
         .canonicalize(".")
         .await
         .map_err(|error| format!("无法解析远端主目录：{error}"))?;
-    let requested = connection.remote_dir.trim();
+    let requested = start_dir
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| connection.remote_dir.trim());
     let path = if requested.is_empty() || requested == "." {
         home
     } else {
@@ -1008,181 +1046,327 @@ async fn connect(
     Ok((path, handle, sftp))
 }
 
+/// 连接持续这么久后才把连续重连计数清零，避免 accept-then-drop 快速刷掉重试预算。
+const RECONNECT_STABLE: Duration = Duration::from_secs(10);
+
 async fn run_worker(
     connection: RemoteConnection,
     key_path: Option<PathBuf>,
     credentials: RemoteCredentials,
+    policy: RemotePolicy,
     requests: Receiver<RemoteRequest>,
     events: Sender<RemoteEvent>,
 ) {
     let _ = events.send(RemoteEvent::Connecting).await;
-    let (path, handle, sftp) = match connect(&connection, key_path.as_deref(), &credentials).await {
-        Ok(value) => value,
-        Err(message) => {
-            let _ = events
-                .send(RemoteEvent::Error {
-                    context: "连接".to_string(),
-                    message,
-                })
-                .await;
-            return;
-        }
-    };
-    let entries = match list_entries(&sftp, &path).await {
-        Ok(entries) => entries,
-        Err(message) => {
-            let _ = events
-                .send(RemoteEvent::Error {
-                    context: "读取初始目录".to_string(),
-                    message,
-                })
-                .await;
-            return;
-        }
-    };
-    let _ = events.send(RemoteEvent::Connected { path, entries }).await;
     let monitor_prefix = monitor::marker_prefix();
+    let mut current_dir: Option<String> = None;
+    let mut had_connection = false;
+    let mut attempts = 0u32;
 
-    while let Ok(request) = requests.recv().await {
-        log::debug!("远程：收到请求 {}", request.label());
-        match request {
-            RemoteRequest::List { path } => match list_entries(&sftp, &path).await {
-                Ok(entries) => {
-                    let _ = events.send(RemoteEvent::Listed { path, entries }).await;
-                }
-                Err(message) => {
+    loop {
+        let start_dir = current_dir.clone();
+        let (path, handle, sftp) = match connect(
+            &connection,
+            key_path.as_deref(),
+            &credentials,
+            policy,
+            start_dir.as_deref(),
+        )
+        .await
+        {
+            Ok(value) => value,
+            Err(message) => {
+                if !had_connection {
                     let _ = events
                         .send(RemoteEvent::Error {
-                            context: format!("读取目录 {path}"),
+                            context: "连接".to_string(),
                             message,
                         })
                         .await;
+                    return;
                 }
-            },
-            RemoteRequest::ReadFile { path } => match read_text(&sftp, &path).await {
-                Ok(text) => {
-                    log::debug!("远程：已读取 {} 字节 {}", text.len(), path);
-                    let _ = events.send(RemoteEvent::TextFile { path, text }).await;
+                if !connect_error_is_retryable(&message) {
+                    let _ = events.send(RemoteEvent::ReconnectFailed { message }).await;
+                    return;
                 }
-                Err(message) => {
-                    let _ = events
-                        .send(RemoteEvent::Error {
-                            context: format!("打开 {path}"),
-                            message,
-                        })
-                        .await;
+                if !wait_before_retry(&policy, &mut attempts, &requests, &events, &message).await {
+                    return;
                 }
-            },
-            RemoteRequest::WriteFile { path, bytes } => {
-                match timeout_op(sftp.write(&path, &bytes)).await {
-                    Ok(()) => {
-                        let _ = events.send(RemoteEvent::Saved { path }).await;
-                    }
-                    Err(message) => {
-                        let _ = events
-                            .send(RemoteEvent::Error {
-                                context: format!("保存 {path}"),
-                                message,
-                            })
-                            .await;
-                    }
-                }
+                continue;
             }
-            RemoteRequest::CreateDir { path } => match timeout_op(sftp.create_dir(&path)).await {
-                Ok(()) => {
-                    let _ = events.send(RemoteEvent::CreatedDir { path }).await;
-                }
-                Err(message) => {
-                    let _ = events
-                        .send(RemoteEvent::Error {
-                            context: format!("新建目录 {path}"),
-                            message,
-                        })
-                        .await;
-                }
-            },
-            RemoteRequest::Rename { from, to } => match timeout_op(sftp.rename(&from, &to)).await {
-                Ok(()) => {
-                    let _ = events.send(RemoteEvent::Renamed { from, to }).await;
-                }
-                Err(message) => {
-                    let _ = events
-                        .send(RemoteEvent::Error {
-                            context: format!("重命名 {from}"),
-                            message,
-                        })
-                        .await;
-                }
-            },
-            RemoteRequest::Remove {
-                path,
-                is_dir,
-                is_symlink,
-            } => match remove_remote(&sftp, &path, is_dir, is_symlink).await {
-                Ok(()) => {
-                    let _ = events.send(RemoteEvent::Removed { path }).await;
-                }
-                Err(message) => {
-                    let _ = events
-                        .send(RemoteEvent::Error {
-                            context: format!("删除 {path}"),
-                            message,
-                        })
-                        .await;
-                }
-            },
-            RemoteRequest::Upload { local, remote } => {
-                let result = async {
-                    let bytes = tokio::fs::read(&local)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                    timeout_op(sftp.write(&remote, &bytes)).await
-                }
-                .await;
-                match result {
-                    Ok(()) => {
-                        let _ = events.send(RemoteEvent::Uploaded { local, remote }).await;
-                    }
-                    Err(message) => {
-                        let _ = events
-                            .send(RemoteEvent::Error {
-                                context: format!("上传 {} → {remote}", local.display()),
-                                message,
-                            })
-                            .await;
-                    }
-                }
+        };
+        had_connection = true;
+        current_dir = Some(path.clone());
+        let entries = match list_entries(&sftp, &path).await {
+            Ok(entries) => entries,
+            Err(message) => {
+                let _ = events
+                    .send(RemoteEvent::Error {
+                        context: "读取初始目录".to_string(),
+                        message,
+                    })
+                    .await;
+                return;
             }
-            RemoteRequest::Download { remote, local } => {
-                let result = async {
-                    let bytes = timeout_op(sftp.read(&remote)).await?;
-                    tokio::fs::write(&local, bytes)
-                        .await
-                        .map_err(|error| error.to_string())
-                }
-                .await;
-                match result {
-                    Ok(()) => {
-                        let _ = events.send(RemoteEvent::Downloaded { remote, local }).await;
+        };
+        let _ = events.send(RemoteEvent::Connected { path, entries }).await;
+        let connected_at = Instant::now();
+        let mut ticker = tokio::time::interval(Duration::from_secs(2));
+        ticker.tick().await;
+
+        loop {
+            tokio::select! {
+                request = requests.recv() => {
+                    let Ok(request) = request else {
+                        return;
+                    };
+                    log::debug!("远程：收到请求 {}", request.label());
+                    handle_request(
+                        request,
+                        &sftp,
+                        &handle,
+                        &events,
+                        &monitor_prefix,
+                        &mut current_dir,
+                    )
+                    .await;
+                    if events.is_closed() {
+                        return;
                     }
-                    Err(message) => {
-                        let _ = events
-                            .send(RemoteEvent::Error {
-                                context: format!("下载 {remote}"),
-                                message,
-                            })
-                            .await;
+                    if handle.is_closed() {
+                        break;
                     }
                 }
-            }
-            RemoteRequest::Monitor { seq } => {
-                let _ = events.send(RemoteEvent::MonitorStarted { seq }).await;
-                let result = collect_monitor(&handle, &monitor_prefix).await;
-                let _ = events.send(RemoteEvent::Monitor { seq, result }).await;
+                _ = ticker.tick() => {
+                    if handle.is_closed() {
+                        break;
+                    }
+                }
             }
         }
-        if events.is_closed() {
+
+        let stable = connected_at.elapsed() >= RECONNECT_STABLE;
+        if stable {
+            attempts = 0;
+        }
+        let message = "SSH 连接已断开".to_string();
+        let _ = events
+            .send(RemoteEvent::Disconnected {
+                message: message.clone(),
+            })
+            .await;
+        if !policy.reconnect_enabled() {
             return;
+        }
+        if !wait_before_retry(&policy, &mut attempts, &requests, &events, &message).await {
+            return;
+        }
+    }
+}
+
+async fn handle_request(
+    request: RemoteRequest,
+    sftp: &SftpSession,
+    handle: &Handle<Handler>,
+    events: &Sender<RemoteEvent>,
+    monitor_prefix: &str,
+    current_dir: &mut Option<String>,
+) {
+    match request {
+        RemoteRequest::List { path } => match list_entries(sftp, &path).await {
+            Ok(entries) => {
+                *current_dir = Some(path.clone());
+                let _ = events.send(RemoteEvent::Listed { path, entries }).await;
+            }
+            Err(message) => {
+                let _ = events
+                    .send(RemoteEvent::Error {
+                        context: format!("读取目录 {path}"),
+                        message,
+                    })
+                    .await;
+            }
+        },
+        RemoteRequest::ReadFile { path } => match read_text(sftp, &path).await {
+            Ok(text) => {
+                log::debug!("远程：已读取 {} 字节 {}", text.len(), path);
+                let _ = events.send(RemoteEvent::TextFile { path, text }).await;
+            }
+            Err(message) => {
+                let _ = events
+                    .send(RemoteEvent::Error {
+                        context: format!("打开 {path}"),
+                        message,
+                    })
+                    .await;
+            }
+        },
+        RemoteRequest::WriteFile { path, bytes } => {
+            match timeout_op(sftp.write(&path, &bytes)).await {
+                Ok(()) => {
+                    let _ = events.send(RemoteEvent::Saved { path }).await;
+                }
+                Err(message) => {
+                    let _ = events
+                        .send(RemoteEvent::Error {
+                            context: format!("保存 {path}"),
+                            message,
+                        })
+                        .await;
+                }
+            }
+        }
+        RemoteRequest::CreateDir { path } => match timeout_op(sftp.create_dir(&path)).await {
+            Ok(()) => {
+                let _ = events.send(RemoteEvent::CreatedDir { path }).await;
+            }
+            Err(message) => {
+                let _ = events
+                    .send(RemoteEvent::Error {
+                        context: format!("新建目录 {path}"),
+                        message,
+                    })
+                    .await;
+            }
+        },
+        RemoteRequest::Rename { from, to } => match timeout_op(sftp.rename(&from, &to)).await {
+            Ok(()) => {
+                let _ = events.send(RemoteEvent::Renamed { from, to }).await;
+            }
+            Err(message) => {
+                let _ = events
+                    .send(RemoteEvent::Error {
+                        context: format!("重命名 {from}"),
+                        message,
+                    })
+                    .await;
+            }
+        },
+        RemoteRequest::Remove {
+            path,
+            is_dir,
+            is_symlink,
+        } => match remove_remote(sftp, &path, is_dir, is_symlink).await {
+            Ok(()) => {
+                let _ = events.send(RemoteEvent::Removed { path }).await;
+            }
+            Err(message) => {
+                let _ = events
+                    .send(RemoteEvent::Error {
+                        context: format!("删除 {path}"),
+                        message,
+                    })
+                    .await;
+            }
+        },
+        RemoteRequest::Upload { local, remote } => {
+            let result = async {
+                let bytes = tokio::fs::read(&local)
+                    .await
+                    .map_err(|error| error.to_string())?;
+                timeout_op(sftp.write(&remote, &bytes)).await
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    let _ = events.send(RemoteEvent::Uploaded { local, remote }).await;
+                }
+                Err(message) => {
+                    let _ = events
+                        .send(RemoteEvent::Error {
+                            context: format!("上传 {} → {remote}", local.display()),
+                            message,
+                        })
+                        .await;
+                }
+            }
+        }
+        RemoteRequest::Download { remote, local } => {
+            let result = async {
+                let bytes = timeout_op(sftp.read(&remote)).await?;
+                tokio::fs::write(&local, bytes)
+                    .await
+                    .map_err(|error| error.to_string())
+            }
+            .await;
+            match result {
+                Ok(()) => {
+                    let _ = events.send(RemoteEvent::Downloaded { remote, local }).await;
+                }
+                Err(message) => {
+                    let _ = events
+                        .send(RemoteEvent::Error {
+                            context: format!("下载 {remote}"),
+                            message,
+                        })
+                        .await;
+                }
+            }
+        }
+        RemoteRequest::Monitor { seq } => {
+            let _ = events.send(RemoteEvent::MonitorStarted { seq }).await;
+            let result = collect_monitor(handle, monitor_prefix).await;
+            let _ = events.send(RemoteEvent::Monitor { seq, result }).await;
+        }
+    }
+}
+
+/// 认证、密钥和主机身份错误不重试，避免反复提交错误凭据或忽略主机密钥变化。
+fn connect_error_is_retryable(message: &str) -> bool {
+    const FATAL: [&str; 13] = [
+        "认证被拒绝",
+        "认证失败",
+        "需要 SSH 密码",
+        "私钥需要口令",
+        "私钥口令错误",
+        "私钥无效",
+        "找不到连接引用的私钥",
+        "无法读取私钥",
+        "主机密钥",
+        "Key changed",
+        "UnknownKey",
+        "Unknown server key",
+        "host key",
+    ];
+    !FATAL.iter().any(|needle| message.contains(needle))
+}
+
+async fn wait_before_retry(
+    policy: &RemotePolicy,
+    attempts: &mut u32,
+    requests: &Receiver<RemoteRequest>,
+    events: &Sender<RemoteEvent>,
+    message: &str,
+) -> bool {
+    let next = attempts.saturating_add(1);
+    let max = policy.max_attempts();
+    if max.is_some_and(|max| next > max) {
+        let _ = events
+            .send(RemoteEvent::ReconnectFailed {
+                message: format!("{message}；已达到重连次数上限"),
+            })
+            .await;
+        return false;
+    }
+    *attempts = next;
+    let interval_secs = policy.reconnect_interval().as_secs();
+    let _ = events
+        .send(RemoteEvent::Reconnecting {
+            attempt: *attempts,
+            max,
+            interval_secs,
+            message: message.to_string(),
+        })
+        .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(interval_secs);
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return true,
+            request = requests.recv() => {
+                if request.is_err() {
+                    return false;
+                }
+            }
         }
     }
 }
@@ -1308,9 +1492,7 @@ fn map_monitor_error(error: russh::Error) -> MonitorError {
         | russh::Error::KeepaliveTimeout
         | russh::Error::InactivityTimeout
         | russh::Error::SendError
-        | russh::Error::IO(_) => {
-            MonitorError::Disconnected("SSH 连接已断开，需重新打开远程窗口".to_string())
-        }
+        | russh::Error::IO(_) => MonitorError::Disconnected("SSH 连接已断开".to_string()),
         russh::Error::RequestDenied => {
             MonitorError::Unsupported("服务器拒绝执行监控命令".to_string())
         }
@@ -1480,6 +1662,8 @@ mod tests {
         HashAlg, PrivateKey,
         ssh_key::{Algorithm, LineEnding},
     };
+
+    use crate::remote_policy::RemotePolicy;
 
     use super::{
         KeyLoadError, RemoteCredentials, RemoteKey, decode_key_for_connect, join_path, parent_path,
@@ -1730,6 +1914,36 @@ mod tests {
         assert!(!valid_remote_name(".."));
         assert!(!valid_remote_name("a/b"));
         assert!(!valid_remote_name(""));
+    }
+
+    #[test]
+    fn keepalive_policy_controls_russh_config() {
+        let on = super::russh_config(RemotePolicy {
+            keepalive: true,
+            reconnect_attempts: 0,
+            reconnect_interval_secs: 5,
+        });
+        assert!(on.keepalive_interval.is_some());
+        assert!(on.inactivity_timeout.is_some());
+        assert_eq!(on.keepalive_max, 3);
+        let off = super::russh_config(RemotePolicy {
+            keepalive: false,
+            reconnect_attempts: 0,
+            reconnect_interval_secs: 5,
+        });
+        assert!(off.keepalive_interval.is_none());
+        assert!(off.inactivity_timeout.is_none());
+    }
+
+    #[test]
+    fn authentication_errors_are_not_auto_retried() {
+        assert!(!super::connect_error_is_retryable("SSH 密码认证被拒绝"));
+        assert!(!super::connect_error_is_retryable("私钥口令错误"));
+        assert!(!super::connect_error_is_retryable(
+            "SSH 连接失败：UnknownKey"
+        ));
+        assert!(super::connect_error_is_retryable("SSH 连接超时"));
+        assert!(super::connect_error_is_retryable("SFTP 连接超时"));
     }
 
     // 保留 Path 导入以提醒测试中的路径断言都在临时目录内。

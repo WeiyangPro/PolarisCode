@@ -52,6 +52,9 @@ use jiff::{Timestamp, tz::TimeZone};
 use serde_json::Value;
 
 use crate::remote::{self, RemoteAuth, RemoteConnection, RemoteCredentials, RemoteKey};
+use crate::remote_policy::{
+    RECONNECT_ATTEMPTS, RECONNECT_INTERVALS, RECONNECT_UNLIMITED, RemotePolicy,
+};
 use crate::remote_window::RemoteWindow;
 use crate::sidebar::{Panel as SidebarPanel, SidebarRail, Utility as SidebarUtility};
 use crate::{
@@ -181,6 +184,8 @@ enum SettingsPage {
     Editor,
     /// 主题、玻璃、背景。
     Appearance,
+    /// SSH 保活与断线重连。
+    Remote,
 }
 
 impl SettingsPage {
@@ -188,6 +193,7 @@ impl SettingsPage {
         match self {
             Self::Appearance => "appearance",
             Self::Editor => "editor",
+            Self::Remote => "remote",
         }
     }
 
@@ -195,6 +201,7 @@ impl SettingsPage {
         match self {
             Self::Appearance => "外观设置",
             Self::Editor => "编辑器设置",
+            Self::Remote => "远程设置",
         }
     }
 }
@@ -238,7 +245,7 @@ impl ExplorerTab {
 }
 
 /// 设置窗口左侧的栏目；以后加模块只需在这里加一项和对应的页面。
-const SETTINGS_SECTIONS: [(SettingsPage, &str, &str, IconName); 2] = [
+const SETTINGS_SECTIONS: [(SettingsPage, &str, &str, IconName); 3] = [
     (SettingsPage::Editor, "editor", "编辑器设置", IconName::Code),
     (
         SettingsPage::Appearance,
@@ -246,6 +253,7 @@ const SETTINGS_SECTIONS: [(SettingsPage, &str, &str, IconName); 2] = [
         "外观设置",
         IconName::Palette,
     ),
+    (SettingsPage::Remote, "remote", "远程设置", IconName::Server),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4944,6 +4952,8 @@ impl ElyCodeApp {
             .gap_2()
             .h(titlebar_height)
             .px_2()
+            // 主窗口标题栏自行拼装；Windows 下让关闭按钮像 ColumnShell 一样贴住用户区右缘。
+            .when(cfg!(target_os = "windows"), |bar| bar.pr_0())
             .bg(background)
             .border_b_1()
             .border_color(colors.border)
@@ -6341,8 +6351,12 @@ impl ElyCodeApp {
             form.test_result = None;
         }
         cx.notify();
-        let receiver = match remote::probe_async(connection, key_path, RemoteCredentials { secret })
-        {
+        let receiver = match remote::probe_async(
+            connection,
+            key_path,
+            RemoteCredentials { secret },
+            RemotePolicy::from_settings(&self.settings),
+        ) {
             Ok(receiver) => receiver,
             Err(error) => {
                 if let Overlay::RemoteForm(form) = &mut self.overlay {
@@ -6881,7 +6895,12 @@ impl ElyCodeApp {
     ) {
         let label = connection.label();
         self.set_notice(format!("正在测试 {label}…"), false, cx);
-        let receiver = match remote::probe_async(connection, key_path, credentials) {
+        let receiver = match remote::probe_async(
+            connection,
+            key_path,
+            credentials,
+            RemotePolicy::from_settings(&self.settings),
+        ) {
             Ok(receiver) => receiver,
             Err(error) => {
                 self.set_notice(error, true, cx);
@@ -7061,6 +7080,7 @@ impl ElyCodeApp {
         cx: &mut Context<Self>,
     ) {
         let settings = self.settings.clone();
+        let policy = RemotePolicy::from_settings(&self.settings);
         let background = self.background();
         let app = cx.entity();
         cx.defer(move |cx| {
@@ -7087,6 +7107,7 @@ impl ElyCodeApp {
                         connection.clone(),
                         key_path.clone(),
                         credentials.clone(),
+                        policy,
                         settings.clone(),
                         window,
                         cx,
@@ -8357,6 +8378,7 @@ impl ElyCodeApp {
         let page = match self.settings_page {
             SettingsPage::Appearance => self.settings_appearance(window, cx),
             SettingsPage::Editor => self.settings_editor(cx),
+            SettingsPage::Remote => self.settings_remote(cx),
         };
         div()
             .flex()
@@ -9126,6 +9148,123 @@ impl ElyCodeApp {
             .child(scrolling)
             .child(language)
             .into_any_element()
+    }
+
+    /// 远程设置：SSH 保活和断线重连。
+    fn settings_remote(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let this = cx.entity();
+        let keepalive = {
+            let this = this.clone();
+            Switch::new("settings-remote-keepalive", self.settings.remote_keepalive)
+                .name("连接保活")
+                .on_change(move |on, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.set_remote_keepalive(on, cx));
+                })
+        };
+        let attempts_value = self.settings.remote_reconnect_attempts;
+        let mut attempt_values = RECONNECT_ATTEMPTS.to_vec();
+        if !attempt_values.contains(&attempts_value) {
+            attempt_values.push(attempts_value);
+            attempt_values.sort_unstable();
+        }
+        let attempt_choices: Vec<Choice> = attempt_values
+            .into_iter()
+            .map(|attempt| {
+                let label = if attempt == 0 {
+                    "不重连".to_string()
+                } else if attempt == RECONNECT_UNLIMITED {
+                    "无限".to_string()
+                } else {
+                    format!("{attempt} 次")
+                };
+                Choice::new(attempt.to_string(), label)
+            })
+            .collect();
+        let attempts = {
+            let this = this.clone();
+            Select::new("settings-remote-attempts", attempt_choices)
+                .label("重试次数")
+                .selected(attempts_value.to_string())
+                .size(ControlSize::Sm)
+                .on_change(move |value, _, cx| {
+                    let Ok(attempts) = value.parse::<u32>() else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.set_remote_reconnect_attempts(attempts, cx);
+                    });
+                })
+        };
+        let interval_value = self.settings.remote_reconnect_interval_secs;
+        let mut interval_values = RECONNECT_INTERVALS.to_vec();
+        if !interval_values.contains(&interval_value) {
+            interval_values.push(interval_value);
+            interval_values.sort_unstable();
+        }
+        let interval_choices: Vec<Choice> = interval_values
+            .into_iter()
+            .map(|seconds| Choice::new(seconds.to_string(), format!("{seconds} 秒")))
+            .collect();
+        let interval = {
+            let this = this.clone();
+            Select::new("settings-remote-interval", interval_choices)
+                .label("重试间隔")
+                .selected(interval_value.to_string())
+                .size(ControlSize::Sm)
+                .disabled(attempts_value == 0)
+                .on_change(move |value, _, cx| {
+                    let Ok(seconds) = value.parse::<u64>() else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.set_remote_reconnect_interval(seconds, cx);
+                    });
+                })
+        };
+        let connection = SettingsSection::new("连接")
+            .description("空闲时发送 SSH 心跳，保持远程会话在线。")
+            .row(
+                SettingsRow::new("连接保活")
+                    .description("空闲时保持 SSH 连接。")
+                    .control(keepalive),
+            );
+        let reconnect = SettingsSection::new("自动重连")
+            .description("设置对之后打开的远程窗口生效。")
+            .row(
+                SettingsRow::new("重试次数")
+                    .description("0 次为不重连，无限为持续重试。")
+                    .control(div().w(px(150.0)).child(attempts)),
+            )
+            .row(
+                SettingsRow::new("重试间隔")
+                    .description("每次重连前等待的秒数。")
+                    .control(div().w(px(150.0)).child(interval)),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_6()
+            .child(connection)
+            .child(reconnect)
+            .into_any_element()
+    }
+
+    fn set_remote_keepalive(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.settings.remote_keepalive = on;
+        self.persist();
+        cx.notify();
+    }
+
+    fn set_remote_reconnect_attempts(&mut self, attempts: u32, cx: &mut Context<Self>) {
+        self.settings.remote_reconnect_attempts = attempts;
+        self.persist();
+        cx.notify();
+    }
+
+    fn set_remote_reconnect_interval(&mut self, seconds: u64, cx: &mut Context<Self>) {
+        self.settings.remote_reconnect_interval_secs = seconds.clamp(1, 300);
+        self.persist();
+        cx.notify();
     }
 
     /// 完整的主题网格，内置与自定义主题混在一起，不按明暗分组。

@@ -282,7 +282,7 @@ impl MonitorPhase {
             Self::Stopped => "采集和自动重试已停止。",
             Self::Retrying => "等待下一次重试。",
             Self::Failed => "本轮自动重试次数已用完。",
-            Self::Disconnected => "SSH 连接已断开，需重新打开远程窗口。",
+            Self::Disconnected => "SSH 连接已断开。",
             Self::Unsupported => "需要 Linux 的 /proc。",
         }
     }
@@ -456,15 +456,16 @@ impl MonitorState {
         {
             self.phase = MonitorPhase::Starting;
             self.next_at = now;
+            self.last_error = None;
         }
     }
 
     pub fn on_disconnected(&mut self, _now: Instant) {
         if self.enabled {
-            self.enabled = false;
             self.phase = MonitorPhase::Disconnected;
             self.in_flight = None;
-            self.last_error = Some("SSH 连接已断开，需重新打开远程窗口".to_string());
+            self.in_flight_started = false;
+            self.last_error = Some("SSH 连接已断开".to_string());
         }
     }
 
@@ -578,7 +579,6 @@ impl MonitorState {
             return;
         }
         if matches!(error, MonitorError::Disconnected(_)) {
-            self.enabled = false;
             self.phase = MonitorPhase::Disconnected;
             return;
         }

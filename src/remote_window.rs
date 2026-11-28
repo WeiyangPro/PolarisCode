@@ -131,6 +131,7 @@ impl RemoteWindow {
         connection: RemoteConnection,
         key_path: Option<PathBuf>,
         credentials: RemoteCredentials,
+        policy: crate::remote_policy::RemotePolicy,
         settings: Settings,
         _window: &mut Window,
         cx: &mut Context<Self>,
@@ -144,7 +145,7 @@ impl RemoteWindow {
             .unwrap_or_default();
         let terminal_error: Rc<RefCell<Option<SharedString>>> = Rc::new(RefCell::new(None));
         let error_slot = terminal_error.clone();
-        let launch = ssh_launch(&connection, key_path.as_deref());
+        let launch = ssh_launch(&connection, key_path.as_deref(), policy.keepalive);
         let terminal = cx.new(move |cx| match Terminal::spawn(launch, cx) {
             Ok(terminal) => terminal,
             Err(error) => {
@@ -155,7 +156,7 @@ impl RemoteWindow {
         });
         let terminal_error = terminal_error.borrow_mut().take();
         let (session, events) =
-            match RemoteSession::spawn(connection.clone(), key_path, credentials) {
+            match RemoteSession::spawn(connection.clone(), key_path, credentials, policy) {
                 Ok(value) => (Some(value.0), Some(value.1)),
                 Err(error) => {
                     log::error!("远程：后台通道启动失败：{error}");
@@ -231,6 +232,38 @@ impl RemoteWindow {
                     text: "已连接".into(),
                     error: false,
                 };
+            }
+            RemoteEvent::Disconnected { message } => {
+                self.sftp_connected = false;
+                self.status = RemoteStatus {
+                    text: message.into(),
+                    error: true,
+                };
+                self.monitor.on_disconnected(Instant::now());
+            }
+            RemoteEvent::Reconnecting {
+                attempt,
+                max,
+                interval_secs,
+                message,
+            } => {
+                self.sftp_connected = false;
+                let max = max
+                    .map(|max| max.to_string())
+                    .unwrap_or_else(|| "∞".to_string());
+                self.status = RemoteStatus {
+                    text: format!("重连中 {attempt}/{max} · {interval_secs} 秒后重试（{message}）")
+                        .into(),
+                    error: false,
+                };
+            }
+            RemoteEvent::ReconnectFailed { message } => {
+                self.sftp_connected = false;
+                self.status = RemoteStatus {
+                    text: message.into(),
+                    error: true,
+                };
+                self.monitor.on_disconnected(Instant::now());
             }
             RemoteEvent::Listed { path, entries } => {
                 self.cwd = path;
@@ -400,10 +433,23 @@ impl RemoteWindow {
 
     /// 返回仍可用的后台通道；断开时在状态栏说明，而不是静默失败。
     fn live_session(&mut self, cx: &mut Context<Self>) -> Option<RemoteSession> {
+        if !self.sftp_connected {
+            let retrying = self.session.as_ref().is_some_and(RemoteSession::is_alive);
+            self.set_status(
+                if retrying {
+                    "连接不可用，正在重连"
+                } else {
+                    "SFTP 连接已断开"
+                },
+                true,
+                cx,
+            );
+            return None;
+        }
         match &self.session {
             Some(session) if session.is_alive() => Some(session.clone()),
             Some(_) => {
-                self.set_status("SFTP 连接已断开，需关闭窗口后重新连接。", true, cx);
+                self.set_status("SFTP 连接已断开", true, cx);
                 None
             }
             None => {
@@ -2448,13 +2494,18 @@ fn remote_name(path: &str) -> String {
         .to_string()
 }
 
-fn ssh_launch(connection: &RemoteConnection, key_path: Option<&Path>) -> Launch {
-    let program = ssh_program();
+fn ssh_args(
+    connection: &RemoteConnection,
+    key_path: Option<&Path>,
+    keepalive: bool,
+) -> Vec<String> {
     let mut args = vec![
         "-o".to_string(),
         "ConnectTimeout=20".to_string(),
         "-o".to_string(),
-        "ServerAliveInterval=30".to_string(),
+        format!("ServerAliveInterval={}", if keepalive { 30 } else { 0 }),
+        "-o".to_string(),
+        format!("ServerAliveCountMax={}", if keepalive { 3 } else { 0 }),
         "-o".to_string(),
         "StrictHostKeyChecking=accept-new".to_string(),
         "-p".to_string(),
@@ -2467,8 +2518,12 @@ fn ssh_launch(connection: &RemoteConnection, key_path: Option<&Path>) -> Launch 
         args.push("IdentitiesOnly=yes".to_string());
     }
     args.push(connection.label());
+    args
+}
+
+fn ssh_launch(connection: &RemoteConnection, key_path: Option<&Path>, keepalive: bool) -> Launch {
     Launch {
-        program: Some((program, args)),
+        program: Some((ssh_program(), ssh_args(connection, key_path, keepalive))),
         cwd: None,
         env: Vec::new(),
     }
@@ -2487,4 +2542,35 @@ fn ssh_program() -> String {
         }
     }
     "ssh".to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::ssh_args;
+    use crate::remote::{RemoteAuth, RemoteConnection};
+
+    fn connection() -> RemoteConnection {
+        RemoteConnection {
+            id: "test".into(),
+            name: "测试".into(),
+            host: "example.com".into(),
+            port: 2222,
+            username: "root".into(),
+            auth: RemoteAuth::Password,
+            remote_dir: ".".into(),
+        }
+    }
+
+    #[test]
+    fn keepalive_controls_the_terminal_args() {
+        let on = ssh_args(&connection(), None, true);
+        assert!(on.iter().any(|arg| arg == "ServerAliveInterval=30"));
+        assert!(on.iter().any(|arg| arg == "ServerAliveCountMax=3"));
+        let off = ssh_args(&connection(), Some(Path::new("/tmp/key")), false);
+        assert!(off.iter().any(|arg| arg == "ServerAliveInterval=0"));
+        assert!(off.iter().any(|arg| arg == "ServerAliveCountMax=0"));
+        assert!(off.iter().any(|arg| arg == "-i"));
+    }
 }

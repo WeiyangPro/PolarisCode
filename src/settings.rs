@@ -106,6 +106,15 @@ pub struct Settings {
     /// 保存在本机密钥库中的 SSH 私钥元数据；私钥正文保存在磁盘文件中。
     #[serde(default)]
     pub remote_keys: Vec<RemoteKey>,
+    /// 远程连接空闲时发送 SSH 心跳。
+    #[serde(default = "default_remote_keepalive")]
+    pub remote_keepalive: bool,
+    /// 断开后的自动重连次数；0 表示不重连，`u32::MAX` 表示无限。
+    #[serde(default)]
+    pub remote_reconnect_attempts: u32,
+    /// 自动重连的固定等待秒数。
+    #[serde(default = "default_remote_reconnect_interval")]
+    pub remote_reconnect_interval_secs: u64,
     /// 编辑器代码字号，单位为 px。
     pub editor_font_px: f32,
     /// 界面字号，单位为 px。
@@ -153,6 +162,9 @@ impl Default for Settings {
             session: EditorSession::default(),
             remote_connections: Vec::new(),
             remote_keys: Vec::new(),
+            remote_keepalive: true,
+            remote_reconnect_attempts: 0,
+            remote_reconnect_interval_secs: 5,
             editor_font_px: 13.0,
             ui_font_px: 13.0,
             ui_font: None,
@@ -171,6 +183,14 @@ impl Default for Settings {
             recent_files: Vec::new(),
         }
     }
+}
+
+fn default_remote_keepalive() -> bool {
+    true
+}
+
+fn default_remote_reconnect_interval() -> u64 {
+    5
 }
 
 /// 当前平台的 ElyCode 配置目录。
@@ -274,6 +294,7 @@ impl Settings {
             self.session.active_file = None;
         }
         let mut connection_ids = std::collections::HashSet::new();
+        self.remote_reconnect_interval_secs = self.remote_reconnect_interval_secs.clamp(1, 300);
         for connection in &mut self.remote_connections {
             connection.normalize();
             if connection.id.is_empty() || !connection_ids.insert(connection.id.clone()) {
@@ -399,6 +420,9 @@ mod tests {
         assert!(settings.last_project.is_none());
         assert!(settings.remote_connections.is_empty());
         assert!(settings.remote_keys.is_empty());
+        assert!(settings.remote_keepalive);
+        assert_eq!(settings.remote_reconnect_attempts, 0);
+        assert_eq!(settings.remote_reconnect_interval_secs, 5);
         assert_eq!(settings.session, EditorSession::default());
     }
 
@@ -409,6 +433,9 @@ mod tests {
         assert!(settings.sidebar);
         assert!((settings.background_opacity - 0.88).abs() < f32::EPSILON);
         assert!((settings.editor_font_px - 13.0).abs() < f32::EPSILON);
+        assert!(settings.remote_keepalive);
+        assert_eq!(settings.remote_reconnect_attempts, 0);
+        assert_eq!(settings.remote_reconnect_interval_secs, 5);
 
         // 兼容移除启动项之前的旧值。
         let old: Settings =
@@ -426,6 +453,7 @@ mod tests {
             ui_font_px: 0.1,
             background_opacity: -1.0,
             explorer_width_px: 9999.0,
+            remote_reconnect_interval_secs: 0,
             ..Settings::default()
         };
         settings.normalize();
@@ -434,6 +462,7 @@ mod tests {
         assert!((settings.ui_font_px - 12.0).abs() < f32::EPSILON);
         assert!((settings.background_opacity - 0.2).abs() < f32::EPSILON);
         assert!((settings.explorer_width_px - EXPLORER_MAX_PX).abs() < f32::EPSILON);
+        assert_eq!(settings.remote_reconnect_interval_secs, 1);
     }
 
     #[test]
@@ -475,6 +504,9 @@ mod tests {
                 managed: false,
                 created_at: 1,
             }],
+            remote_keepalive: false,
+            remote_reconnect_attempts: u32::MAX,
+            remote_reconnect_interval_secs: 9999,
             ..Settings::default()
         };
         settings.normalize();
@@ -483,6 +515,9 @@ mod tests {
         assert_eq!(settings.remote_connections[0].remote_dir, ".");
         assert_eq!(settings.remote_connections[0].host, "example.com");
         assert_eq!(settings.remote_keys[0].path, "C:/keys/deploy");
+        assert!(!settings.remote_keepalive);
+        assert_eq!(settings.remote_reconnect_attempts, u32::MAX);
+        assert_eq!(settings.remote_reconnect_interval_secs, 300);
         let text = serde_json::to_string(&settings).expect("JSON writes");
         let back: Settings = serde_json::from_str(&text).expect("JSON reads");
         assert_eq!(back.remote_connections, settings.remote_connections);
