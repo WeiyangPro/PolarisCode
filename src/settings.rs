@@ -38,6 +38,28 @@ fn nearest(value: f32, choices: &[f32]) -> f32 {
         .unwrap_or(value)
 }
 
+/// 编辑器启动时进入的状态。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StartupMode {
+    /// 打开上次的目录或独立文件，并恢复文件标签。
+    #[default]
+    #[serde(alias = "last_session")]
+    LastWork,
+    /// 不打开工作环境和标签，显示首页；资源管理器默认折叠。
+    Home,
+}
+
+impl StartupMode {
+    /// 设置下拉菜单中使用的稳定值。
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::LastWork => "last_work",
+            Self::Home => "home",
+        }
+    }
+}
+
 /// 最近打开过的目录或文件，只用于快捷入口，不代表磁盘上的任何所有权。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecentProject {
@@ -69,6 +91,8 @@ pub struct Settings {
     pub sidebar: bool,
     /// 资源管理器宽度，单位 px；可通过拖拽右边缘调整。
     pub explorer_width_px: f32,
+    /// 启动时打开上次工作，还是停留在首页。
+    pub startup: StartupMode,
     /// 最近打开的目录和文件，最新的在前。
     pub recent_projects: Vec<RecentProject>,
     /// 最后一次打开的工作环境：目录，或独立的文件。
@@ -116,6 +140,7 @@ impl Default for Settings {
             glass: true,
             sidebar: true,
             explorer_width_px: 240.0,
+            startup: StartupMode::LastWork,
             recent_projects: Vec::new(),
             last_project: None,
             session: EditorSession::default(),
@@ -275,7 +300,7 @@ pub fn save(settings: &Settings) {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXPLORER_MAX_PX, EditorSession, RecentProject, Settings};
+    use super::{EXPLORER_MAX_PX, EditorSession, RecentProject, Settings, StartupMode};
 
     #[test]
     fn defaults_are_a_dark_ely_theme_with_glass_and_no_folder() {
@@ -283,6 +308,7 @@ mod tests {
         assert!(settings.glass);
         assert!(settings.sidebar);
         assert!((settings.explorer_width_px - 240.0).abs() < f32::EPSILON);
+        assert_eq!(settings.startup, StartupMode::LastWork);
         assert!((settings.editor_font_px - 13.0).abs() < f32::EPSILON);
         assert!((settings.ui_font_px - 13.0).abs() < f32::EPSILON);
         assert!((settings.background_opacity - 0.88).abs() < f32::EPSILON);
@@ -310,6 +336,13 @@ mod tests {
         assert!(settings.sidebar);
         assert!((settings.background_opacity - 0.88).abs() < f32::EPSILON);
         assert!((settings.editor_font_px - 13.0).abs() < f32::EPSILON);
+
+        // 兼容移除启动项之前的旧值。
+        let old: Settings =
+            serde_json::from_str(r#"{"startup": "last_session"}"#).expect("旧启动值");
+        assert_eq!(old.startup, StartupMode::LastWork);
+        let home: Settings = serde_json::from_str(r#"{"startup": "home"}"#).expect("首页启动值");
+        assert_eq!(home.startup, StartupMode::Home);
     }
 
     #[test]

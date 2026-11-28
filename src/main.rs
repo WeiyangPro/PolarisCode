@@ -60,46 +60,53 @@ fn main() {
     }
 
     let mut settings = settings::load();
-    let (workspace, initial_file, restore_session) = match target {
-        Some(path) => {
-            let path = std::path::absolute(&path).unwrap_or(path);
-            if path.is_dir() {
-                (Some(path), None, false)
-            } else if path.is_file() {
-                let parent = path.parent().map(|parent| parent.to_path_buf());
-                (parent, Some(path), false)
-            } else {
-                log::error!("应用：{} 既不是文件也不是文件夹", path.display());
-                (None, None, false)
+    let explicit = target.is_some();
+    // “首页”只影响无命令行目标时的启动；显式传入路径仍然打开该路径。
+    let home_startup = !explicit && settings.startup == settings::StartupMode::Home;
+    let (workspace, initial_file, restore_session) = if home_startup {
+        (None, None, false)
+    } else {
+        match target {
+            Some(path) => {
+                let path = std::path::absolute(&path).unwrap_or(path);
+                if path.is_dir() {
+                    (Some(path), None, false)
+                } else if path.is_file() {
+                    let parent = path.parent().map(|parent| parent.to_path_buf());
+                    (parent, Some(path), false)
+                } else {
+                    log::error!("应用：{} 既不是文件也不是文件夹", path.display());
+                    (None, None, false)
+                }
             }
-        }
-        None => {
-            // 程序总是打开上次的目录或独立文件；目标失效时回到未打开状态。
-            match settings
-                .last_project
-                .as_ref()
-                .map(|project| (PathBuf::from(&project.path), project.is_dir))
-            {
-                Some((path, true)) if path.is_dir() => (Some(path), None, true),
-                Some((path, false)) if path.is_file() => (None, Some(path), true),
-                Some(_) => (None, None, false),
-                None => {
-                    // 兼容旧设置文件：没有 last_project 时沿用 last_folder。
-                    let last = settings
-                        .last_folder
-                        .as_ref()
-                        .map(PathBuf::from)
-                        .filter(|folder| folder.is_dir());
-                    match last {
-                        Some(root) => (Some(root), None, true),
-                        None => (None, None, false),
+            None => {
+                // “上次工作”恢复上次的目录或独立文件；目标失效时回到未打开状态。
+                match settings
+                    .last_project
+                    .as_ref()
+                    .map(|project| (PathBuf::from(&project.path), project.is_dir))
+                {
+                    Some((path, true)) if path.is_dir() => (Some(path), None, true),
+                    Some((path, false)) if path.is_file() => (None, Some(path), true),
+                    Some(_) => (None, None, false),
+                    None => {
+                        // 兼容旧设置文件：没有 last_project 时沿用 last_folder。
+                        let last = settings
+                            .last_folder
+                            .as_ref()
+                            .map(PathBuf::from)
+                            .filter(|folder| folder.is_dir());
+                        match last {
+                            Some(root) => (Some(root), None, true),
+                            None => (None, None, false),
+                        }
                     }
                 }
             }
         }
     };
-    // 不提供“默认打开主页/上次编辑”配置；启动侧栏可见，打开上次环境或未打开引导。
-    settings.sidebar = true;
+    // 首页启动折叠资源管理器；其余启动方式保持现有行为，默认显示侧栏。
+    settings.sidebar = !home_startup;
     let has_wallpaper = settings
         .background_image
         .as_deref()

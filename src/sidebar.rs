@@ -27,15 +27,11 @@ use gpui::{
 pub enum Panel {
     /// 文件树与 Git 标签页。
     Explorer,
-    /// 临时测试入口，用于观察切换滑块的滑动动效，没有任何功能。
-    EmptyOne,
-    /// 临时测试入口，用于观察切换滑块的滑动动效，没有任何功能。
-    EmptyTwo,
 }
 
 impl Panel {
     /// 活动栏上方按顺序排列的板块。
-    pub const ALL: &'static [Panel] = &[Panel::Explorer, Panel::EmptyOne, Panel::EmptyTwo];
+    pub const ALL: &'static [Panel] = &[Panel::Explorer];
 
     /// 返回它的排列下标。
     pub fn index(self) -> usize {
@@ -49,8 +45,6 @@ impl Panel {
     pub fn key(self) -> &'static str {
         match self {
             Self::Explorer => "explorer",
-            Self::EmptyOne => "empty-1",
-            Self::EmptyTwo => "empty-2",
         }
     }
 
@@ -58,17 +52,13 @@ impl Panel {
     pub fn label(self) -> &'static str {
         match self {
             Self::Explorer => "资源管理器",
-            Self::EmptyOne => "测试板块 1",
-            Self::EmptyTwo => "测试板块 2",
         }
     }
 
-    /// 按钮图标；两个测试入口用简单几何图形，和真实功能区分。
-    pub fn icon(self) -> Option<IconName> {
+    /// 按钮图标。
+    pub fn icon(self) -> IconName {
         match self {
-            Self::Explorer => Some(IconName::FileText),
-            Self::EmptyOne => Some(IconName::Circle),
-            Self::EmptyTwo => Some(IconName::Square),
+            Self::Explorer => IconName::FileText,
         }
     }
 }
@@ -238,11 +228,7 @@ impl SidebarRail {
                 window.prevent_default()
             })
             .on_click(move |_, window, cx| this(panel, window, cx))
-            .children(
-                panel
-                    .icon()
-                    .map(|icon| Icon::new(icon).size(IconSize::Md).color(ink)),
-            )
+            .child(Icon::new(panel.icon()).size(IconSize::Md).color(ink))
             .into_any_element()
     }
 }

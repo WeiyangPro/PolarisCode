@@ -22,8 +22,8 @@ use ely_gpui_component::{
         HoverInfo, LineNumbers, Metrics, SearchPanel, SymbolKind, SymbolOutline, find_all,
     },
     forms::{
-        ColorPicker, ColorSwatch, FontPicker, Input, InputEvent, RadioCard, Slider, Switch,
-        TextInput,
+        Choice, ColorPicker, ColorSwatch, FontPicker, Input, InputEvent, RadioCard, Select, Slider,
+        Switch, TextInput,
     },
     layout::{Scrollbar, SimpleGrid, resize_handle},
     lists::GitStatus,
@@ -58,7 +58,7 @@ use crate::{
     lsp, search, settings,
     settings::{
         CODE_BASE_PX, EDITOR_FONT_SIZES, EXPLORER_MAX_PX, EXPLORER_MIN_PX, EditorSession,
-        RecentProject, Settings, UI_BASE_PX, UI_FONT_SIZES,
+        RecentProject, Settings, StartupMode, UI_BASE_PX, UI_FONT_SIZES,
     },
     symbols, syntax_plugins, theme_presets,
 };
@@ -86,6 +86,9 @@ impl gpui::Global for SyntaxWindowMarker {}
 /// 拖拽资源管理器右边缘时携带的拖拽类型；不绘制拖拽浮层。
 #[derive(Clone, Copy)]
 struct ExplorerResizeDrag;
+
+/// 固定活动栏宽度，用于把拖拽条定位在资源管理器右边缘。
+const ACTIVITY_RAIL_WIDTH: f32 = 48.0;
 
 /// 编辑器自身快捷键所处的按键上下文。
 const CONTEXT: &str = "ElyCode";
@@ -2643,11 +2646,16 @@ impl ElyCodeApp {
     }
 
     /// 资源管理器右边缘的拖拽分隔条，类似 VSCode 的侧栏 sash。
+    /// 使用绝对定位覆盖边界，不占用布局宽度，因此不会在侧栏和编辑器之间留下缝隙。
     fn explorer_resizer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let left = ACTIVITY_RAIL_WIDTH + self.settings.explorer_width_px - 4.0;
         let this = cx.entity();
         resize_handle("explorer-resizer", Axis::Horizontal, cx)
-            .justify_start()
-            .w(px(6.0))
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(left))
+            .w(px(8.0))
             .aria_label("调整资源管理器宽度")
             .occlude()
             .on_mouse_down(
@@ -7151,6 +7159,45 @@ impl ElyCodeApp {
                     let _ = this.update(cx, |this, cx| this.set_lsp_enabled(on, cx));
                 })
         };
+        let startup = {
+            let this = this.clone();
+            Select::new(
+                "settings-startup",
+                [
+                    Choice::new("last_work", "上次工作"),
+                    Choice::new("home", "首页"),
+                ],
+            )
+            .label("启动时")
+            .selected(self.settings.startup.key())
+            .size(ControlSize::Sm)
+            .on_change(move |key, _, cx| {
+                let mode = if key.as_ref() == "home" {
+                    StartupMode::Home
+                } else {
+                    StartupMode::LastWork
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.settings.startup = mode;
+                    this.persist();
+                    cx.notify();
+                });
+            })
+        };
+        let startup_section = SettingsSection::new("启动")
+            .description("设置下次启动编辑器时恢复工作进度，还是停留在首页。")
+            .row(
+                SettingsRow::new("启动时")
+                    .description(match self.settings.startup {
+                        StartupMode::LastWork => {
+                            "打开上次的目录或独立文件，并恢复文件标签和活动标签。".to_string()
+                        }
+                        StartupMode::Home => {
+                            "不打开工作环境和标签，显示首页，并默认折叠资源管理器。".to_string()
+                        }
+                    })
+                    .control(div().w(px(240.0)).child(startup)),
+            );
         let fonts = SettingsSection::new("字体")
             .row(
                 SettingsRow::new("界面字体")
@@ -7222,6 +7269,7 @@ impl ElyCodeApp {
             .flex()
             .flex_col()
             .gap_6()
+            .child(startup_section)
             .child(fonts)
             .child(cursor)
             .child(scrolling)
@@ -8604,8 +8652,8 @@ impl Render for ElyCodeApp {
             )
             .child(activity)
             .child(sidebar)
-            .children(resizer)
-            .child(editor);
+            .child(editor)
+            .children(resizer);
         let content = div()
             .size_full()
             .flex()
