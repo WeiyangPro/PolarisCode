@@ -95,7 +95,7 @@ pub struct Settings {
     pub startup: StartupMode,
     /// 最近打开的目录和文件，最新的在前。
     pub recent_projects: Vec<RecentProject>,
-    /// 最后一次打开的工作环境：目录，或独立的文件。
+    /// 下次“上次工作”启动时要恢复的目录或独立文件；不代表当前已打开环境。
     pub last_project: Option<RecentProject>,
     /// 上次编辑的标签页和活动文件。
     pub session: EditorSession,

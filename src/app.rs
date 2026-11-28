@@ -756,31 +756,8 @@ impl ElyCodeApp {
     // 文件与文档
     // ---------------------------------------------------------------------
 
-    fn load_workspace(&mut self, root: PathBuf, quiet: bool, cx: &mut Context<Self>) {
-        let root = std::path::absolute(&root).unwrap_or(root);
-        if !root.is_dir() {
-            log::error!("工作区：{} 不是文件夹", root.display());
-            if !quiet {
-                self.set_notice(format!("{} 不是文件夹", root.display()), true, cx);
-            }
-            return;
-        }
-        self.scroll_epoch.fetch_add(1, Ordering::Relaxed);
-        self.files = files::scan_files(&root)
-            .into_iter()
-            .map(SharedString::from)
-            .collect();
-        self.tree = Some(FileTree::new(root.clone()));
-        self.settings.last_folder = Some(root.to_string_lossy().to_string());
-        self.remember_project(&root, true);
-        self.settings.last_project = Some(RecentProject {
-            path: root.to_string_lossy().to_string(),
-            is_dir: true,
-            opened_at: now_seconds(),
-        });
-        self.settings.sidebar = true;
-        let name = folder_name(&root);
-        self.workspace = Some(root);
+    /// 清空项目级服务状态；切换工作区和退出当前环境共用。
+    fn reset_project_services(&mut self) {
         self.git = None;
         self.git_root = None;
         self._git_observed = None;
@@ -801,6 +778,30 @@ impl ElyCodeApp {
             search.truncated = false;
             search.searching = false;
         }
+    }
+
+    fn load_workspace(&mut self, root: PathBuf, quiet: bool, cx: &mut Context<Self>) {
+        let root = std::path::absolute(&root).unwrap_or(root);
+        if !root.is_dir() {
+            log::error!("工作区：{} 不是文件夹", root.display());
+            if !quiet {
+                self.set_notice(format!("{} 不是文件夹", root.display()), true, cx);
+            }
+            return;
+        }
+        self.scroll_epoch.fetch_add(1, Ordering::Relaxed);
+        self.files = files::scan_files(&root)
+            .into_iter()
+            .map(SharedString::from)
+            .collect();
+        self.tree = Some(FileTree::new(root.clone()));
+        self.settings.last_folder = Some(root.to_string_lossy().to_string());
+        self.remember_project(&root, true);
+        self.settings.last_project = Some(new_project_record(&root, true));
+        self.settings.sidebar = true;
+        let name = folder_name(&root);
+        self.workspace = Some(root);
+        self.reset_project_services();
         self.persist();
         if !quiet {
             self.set_notice(format!("已打开 {name}"), false, cx);
@@ -1466,23 +1467,35 @@ impl ElyCodeApp {
         cx.notify();
     }
 
-    /// 当前编辑环境：打开的目录，或没有目录时最后打开的独立文件。
+    /// 当前实际打开的编辑环境：目录，或没有目录时当前打开的文件。
+    ///
+    /// 不能直接返回 `settings.last_project`：它只是下次“上次工作”的恢复目标，
+    /// 首页启动时仍然保留，但此时编辑器并没有真正打开任何环境。
     fn current_project(&self) -> Option<RecentProject> {
         if let Some(root) = &self.workspace {
-            let path = root.to_string_lossy().to_string();
-            return Some(
-                self.settings
-                    .last_project
-                    .clone()
-                    .filter(|project| project.path == path)
-                    .unwrap_or(RecentProject {
-                        path,
-                        is_dir: true,
-                        opened_at: 0,
-                    }),
-            );
+            return Some(self.project_record(root, true));
         }
-        self.settings.last_project.clone()
+        let active_path = self
+            .active
+            .and_then(|ix| self.docs.get(ix))
+            .and_then(|doc| doc.path.clone());
+        let fallback_path = self.docs.iter().find_map(|doc| doc.path.clone());
+        let path = active_path.or(fallback_path)?;
+        Some(self.project_record(&path, false))
+    }
+
+    /// 用当前记录或稳定回退值构造工作环境显示数据，不写入持久化状态。
+    fn project_record(&self, path: &Path, is_dir: bool) -> RecentProject {
+        let text = path.to_string_lossy().to_string();
+        self.settings
+            .last_project
+            .clone()
+            .filter(|project| project.path == text)
+            .unwrap_or(RecentProject {
+                path: text,
+                is_dir,
+                opened_at: 0,
+            })
     }
 
     /// 请求退出当前项目；有未保存文档时先确认。
@@ -1502,8 +1515,8 @@ impl ElyCodeApp {
         }
     }
 
-    /// 关闭所有标签和目录，回到编辑器未打开任何项目的状态。
-    fn exit_project(&mut self, cx: &mut Context<Self>) {
+    /// 统一清空运行时编辑环境；不修改持久化的上次工作目标。
+    fn clear_open_environment(&mut self) {
         let open_paths: Vec<PathBuf> = self
             .docs
             .iter()
@@ -1522,26 +1535,12 @@ impl ElyCodeApp {
         self.workspace = None;
         self.tree = None;
         self.files.clear();
-        self.git = None;
-        self.git_root = None;
-        self._git_observed = None;
-        self._git_acted = None;
-        self.project_symbols = None;
-        self.lsp = None;
-        self.lsp_initialized = false;
-        self.lsp_failed = false;
-        self.lsp_pending.clear();
-        self.lsp_generation += 1;
-        self.lsp_problems.clear();
-        self.completion = None;
-        self.hover = None;
-        if let Some(search) = &mut self.search {
-            search.generation += 1;
-            search.results.clear();
-            search.hits = 0;
-            search.truncated = false;
-            search.searching = false;
-        }
+        self.reset_project_services();
+    }
+
+    /// 关闭所有标签和目录，回到编辑器未打开任何项目的状态。
+    fn exit_project(&mut self, cx: &mut Context<Self>) {
+        self.clear_open_environment();
         self.settings.last_project = None;
         self.settings.last_folder = None;
         self.settings.session = EditorSession::default();
@@ -2404,18 +2403,11 @@ impl ElyCodeApp {
 
     /// 记录打开过的目录/文件，供侧边栏“最近项目”使用；只改记录，不碰磁盘。
     fn remember_project(&mut self, path: &Path, is_dir: bool) {
-        let text = path.to_string_lossy().to_string();
+        let project = new_project_record(path, is_dir);
         self.settings
             .recent_projects
-            .retain(|project| project.path != text);
-        self.settings.recent_projects.insert(
-            0,
-            RecentProject {
-                path: text,
-                is_dir,
-                opened_at: now_seconds(),
-            },
-        );
+            .retain(|recent| recent.path != project.path);
+        self.settings.recent_projects.insert(0, project);
         self.settings.recent_projects.truncate(50);
     }
 
@@ -2441,11 +2433,7 @@ impl ElyCodeApp {
             return;
         }
         self.remember_project(path, false);
-        self.settings.last_project = Some(RecentProject {
-            path: path.to_string_lossy().to_string(),
-            is_dir: false,
-            opened_at: now_seconds(),
-        });
+        self.settings.last_project = Some(new_project_record(path, false));
     }
 
     /// 保存当前标签页顺序与活动文件，供下次启动时恢复编辑进度。
@@ -8776,6 +8764,15 @@ fn folder_name(path: &Path) -> String {
     path.file_name()
         .map(|name| name.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string_lossy().to_string())
+}
+
+/// 创建带当前时间的最近项目记录；目录和独立文件共用。
+fn new_project_record(path: &Path, is_dir: bool) -> RecentProject {
+    RecentProject {
+        path: path.to_string_lossy().to_string(),
+        is_dir,
+        opened_at: now_seconds(),
+    }
 }
 
 /// 当前 Unix 秒，用于最近项目排序和显示。
