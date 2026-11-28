@@ -283,9 +283,9 @@ pub fn read_text(path: &Path) -> Result<String, String> {
     }
     let bytes = std::fs::read(path).map_err(|error| format!("{error}"))?;
     if bytes.iter().take(8 * 1024).any(|byte| *byte == 0) {
-        return Err("这看起来是二进制文件".to_string());
+        return Err("不支持二进制文件".to_string());
     }
-    let text = String::from_utf8(bytes).map_err(|_| "目前只支持 UTF-8 文本".to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| "仅支持 UTF-8 文本".to_string())?;
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 

@@ -276,14 +276,14 @@ impl MonitorPhase {
 
     pub fn description(self) -> &'static str {
         match self {
-            Self::NotStarted => "打开性能标签后将启动监控。",
-            Self::Starting => "正在建立监控通道并等待有效数据。",
+            Self::NotStarted => "",
+            Self::Starting => "正在采集第一份数据。",
             Self::Healthy => "",
-            Self::Stopped => "采集和自动重试已停止，点击右上角电源按钮可启动监控。",
-            Self::Retrying => "仅恢复监控通道，不会主动重连 SSH 终端。",
-            Self::Failed => "已用完本轮重试次数，可手动重试。",
-            Self::Disconnected => "SSH 连接已断开，请重新打开远程窗口。",
-            Self::Unsupported => "需要 Linux 的 /proc；SFTP 与终端不受影响。",
+            Self::Stopped => "采集和自动重试已停止。",
+            Self::Retrying => "等待下一次重试。",
+            Self::Failed => "本轮自动重试次数已用完。",
+            Self::Disconnected => "SSH 连接已断开，需重新打开远程窗口。",
+            Self::Unsupported => "需要 Linux 的 /proc。",
         }
     }
 }
@@ -464,7 +464,7 @@ impl MonitorState {
             self.enabled = false;
             self.phase = MonitorPhase::Disconnected;
             self.in_flight = None;
-            self.last_error = Some("SSH 连接已断开，请重新打开远程窗口".to_string());
+            self.last_error = Some("SSH 连接已断开，需重新打开远程窗口".to_string());
         }
     }
 
@@ -692,7 +692,7 @@ pub fn parse_metrics(raw: &str, prefix: &str) -> Result<RawMetrics, MonitorError
         Ok(metrics)
     } else {
         Err(MonitorError::Unsupported(
-            "此服务器不支持性能监视（需要 Linux 的 /proc）；SFTP 与终端不受影响。".to_string(),
+            "此服务器不支持性能监控（需要 Linux 的 /proc）。".to_string(),
         ))
     }
 }

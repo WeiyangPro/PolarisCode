@@ -382,7 +382,7 @@ impl GitPanel {
             let read = read.await;
             let shown = panel.update(cx, |panel, cx| {
                 let lines = match read {
-                    Ok(Some(lines)) if lines.is_empty() => Err("这个文件没有差异行".into()),
+                    Ok(Some(lines)) if lines.is_empty() => Err("没有可显示的差异。".into()),
                     Ok(Some(lines)) => Ok(Rc::new(lines)),
                     Ok(None) => Err("二进制文件没有可显示的差异".into()),
                     Err(error) => {
@@ -512,9 +512,7 @@ impl Render for GitPanel {
                 );
             }
             State::Outside => {
-                return root.child(Caption::new(
-                    "当前文件夹不是 Git 仓库。打开一个仓库后，这里会显示源代码管理。",
-                ));
+                return root.child(Caption::new("当前文件夹不是 Git 仓库。"));
             }
             State::Failed(error) => {
                 return root.child(

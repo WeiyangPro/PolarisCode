@@ -168,7 +168,7 @@ impl RemoteWindow {
                 error: true,
             },
             (None, None) => RemoteStatus {
-                text: "SFTP 通道启动失败".into(),
+                text: "无法建立 SFTP 连接".into(),
                 error: true,
             },
             (Some(_), _) => RemoteStatus {
@@ -403,11 +403,11 @@ impl RemoteWindow {
         match &self.session {
             Some(session) if session.is_alive() => Some(session.clone()),
             Some(_) => {
-                self.set_status("SFTP 通道已断开，请关闭窗口后重新连接", true, cx);
+                self.set_status("SFTP 连接已断开，需关闭窗口后重新连接。", true, cx);
                 None
             }
             None => {
-                self.set_status("SFTP 通道未连接", true, cx);
+                self.set_status("SFTP 未连接", true, cx);
                 None
             }
         }
@@ -980,7 +980,7 @@ impl RemoteWindow {
                         })
                         .child(if phase == MonitorPhase::Retrying {
                             format!(
-                                "已连续失败 {}/{} 次，等待下一次重试；仅恢复监控通道，不会主动重连 SSH 终端。",
+                                "已连续失败 {}/{} 次，等待下一次重试。",
                                 failures.min(max_attempts),
                                 max_attempts
                             )
@@ -1251,7 +1251,7 @@ impl RemoteWindow {
                         .justify_center()
                         .text_size(px(10.0))
                         .text_color(colors.fg_subtle)
-                        .child("正在收集网络样本…"),
+                        .child("暂无网络数据"),
                 )
             });
         let center = div()
@@ -1304,14 +1304,14 @@ impl RemoteWindow {
                     })
                     .child(match seconds_ago {
                         Some(seconds) => format!("最后更新：{seconds} 秒前"),
-                        None => "等待第一份监控数据".to_string(),
+                        None => "暂无数据".to_string(),
                     }),
             )
             .children(partial.then(|| {
                 div()
                     .text_size(px(9.0))
                     .text_color(colors.warning)
-                    .child("仅部分指标：完整数据需要 Linux /proc")
+                    .child("部分指标不可用（需要 Linux /proc）")
             }));
 
         let mut processes = view
@@ -1451,13 +1451,7 @@ impl RemoteWindow {
                             process_tab == ProcessTab::Command,
                         )),
                 )
-                .children(process_rows)
-                .child(
-                    div()
-                        .text_size(px(9.0))
-                        .text_color(colors.fg_subtle)
-                        .child("显示前 4 个进程"),
-                );
+                .children(process_rows);
 
         div()
             .id("remote-monitor-body")
@@ -1576,7 +1570,7 @@ impl RemoteWindow {
                 .justify_center()
                 .text_size(text_sm)
                 .text_color(colors.fg_subtle)
-                .child("从左侧选择远程文件开始编辑")
+                .child("未打开远程文件")
                 .into_any_element(),
         };
         let terminal_tab = {
@@ -2177,7 +2171,7 @@ impl RemoteWindow {
                         div()
                             .text_size(text_xs)
                             .text_color(colors.danger)
-                            .child("操作立即作用于远端服务器，不会进入本地回收站。"),
+                            .child("删除后无法恢复。"),
                     )
                     .child(
                         div()
@@ -2244,16 +2238,9 @@ impl RemoteWindow {
                         div()
                             .text_size(text_xs)
                             .text_color(colors.fg_muted)
-                            .child("停止当前窗口的监控采集和自动重试，不会主动断开或重连 SSH 终端。SSH 连接正常时，可通过右上角电源按钮启动监控。"),
+                            .child("停止当前窗口的性能监控，不会影响 SSH 连接。"),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .justify_end()
-                            .gap_1()
-                            .child(cancel)
-                            .child(stop),
-                    )
+                    .child(div().flex().justify_end().gap_1().child(cancel).child(stop))
                     .into_any_element();
                 let dismiss = cx.entity();
                 Some(
@@ -2304,13 +2291,13 @@ impl RemoteWindow {
                         div()
                             .text_size(text_sm)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("这个远程文件有未保存修改"),
+                            .child("文件有未保存的修改"),
                     )
                     .child(
                         div()
                             .text_size(text_xs)
                             .text_color(colors.fg_muted)
-                            .child("关闭后修改不会写回远端服务器。"),
+                            .child("关闭后修改将丢失。"),
                     )
                     .child(
                         div()
@@ -2336,7 +2323,7 @@ impl RemoteWindow {
 
     fn rename_remote(&mut self, from: String, name: String, cx: &mut Context<Self>) {
         if !valid_remote_name(&name) {
-            self.set_status("请输入不含 / 的有效名称，且不能是 . 或 ..", true, cx);
+            self.set_status("名称不能包含 /，且不能是 . 或 ..", true, cx);
             return;
         }
         let Some(session) = self.live_session(cx) else {
@@ -2350,7 +2337,7 @@ impl RemoteWindow {
 
     fn create_remote_folder(&mut self, name: String, cx: &mut Context<Self>) {
         if !valid_remote_name(&name) {
-            self.set_status("请输入不含 / 的有效文件夹名称，且不能是 . 或 ..", true, cx);
+            self.set_status("文件夹名称不能包含 /，且不能是 . 或 ..", true, cx);
             return;
         }
         let Some(session) = self.live_session(cx) else {

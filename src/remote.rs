@@ -104,19 +104,19 @@ impl RemoteConnection {
     /// 提交前校验；错误直接显示在表单里。
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
-            return Err("请输入连接名称".to_string());
+            return Err("连接名称不能为空".to_string());
         }
         if self.host.trim().is_empty() {
-            return Err("请输入服务器地址".to_string());
+            return Err("服务器地址不能为空".to_string());
         }
         if self.username.trim().is_empty() {
-            return Err("请输入用户名".to_string());
+            return Err("用户名不能为空".to_string());
         }
         if self.port == 0 {
             return Err("端口必须在 1–65535 之间".to_string());
         }
         if self.auth.key_id().is_some_and(|id| id.trim().is_empty()) {
-            return Err("请选择一个私钥".to_string());
+            return Err("未选择私钥".to_string());
         }
         Ok(())
     }
@@ -174,7 +174,7 @@ impl RemoteKey {
     pub fn validate_name(name: &str) -> Result<String, String> {
         let name = name.trim();
         if name.is_empty() {
-            return Err("请输入密钥名称".to_string());
+            return Err("密钥名称不能为空".to_string());
         }
         if name.chars().count() > 64 {
             return Err("密钥名称不能超过 64 个字符".to_string());
@@ -348,7 +348,7 @@ fn classify_unsupported_key(text: &str) -> String {
     if text.contains("-----BEGIN DSA PRIVATE KEY-----") {
         "暂不支持 DSA 私钥".to_string()
     } else if text.contains("---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----") {
-        "暂不支持 SSH2 私钥格式，请转换为 OpenSSH、PEM/PKCS#8 或 PuTTY PPK".to_string()
+        "不支持 SSH2 私钥格式；需转换为 OpenSSH、PEM/PKCS#8 或 PuTTY PPK".to_string()
     } else if text.contains("-----BEGIN OPENSSH CERTIFICATE-----")
         || text.contains("-----BEGIN CERTIFICATE-----")
     {
@@ -919,7 +919,7 @@ async fn connect(
     )
     .await
     .map_err(|_| "SSH 连接超时".to_string())?
-    .map_err(|error| format!("SSH 握手失败：{error}"))?;
+    .map_err(|error| format!("SSH 连接失败：{error}"))?;
 
     let username = connection.username.as_str();
     let none = handle
@@ -965,7 +965,7 @@ async fn connect(
                 .map_err(|error| format!("私钥认证失败：{error}"))?;
                 if !result.success() {
                     return Err(
-                        "SSH 私钥认证被拒绝：请确认服务器 authorized_keys 已授权这把密钥，并检查连接是否选中了正确密钥。"
+                        "SSH 私钥认证被拒绝，服务器可能未授权该密钥或连接使用了错误的私钥。"
                             .to_string(),
                     );
                 }
@@ -975,12 +975,12 @@ async fn connect(
 
     let channel = tokio::time::timeout(CONNECT_TIMEOUT, handle.channel_open_session())
         .await
-        .map_err(|_| "打开 SFTP 通道超时".to_string())?
-        .map_err(|error| format!("无法打开 SFTP 通道：{error}"))?;
+        .map_err(|_| "SFTP 连接超时".to_string())?
+        .map_err(|error| format!("无法建立 SFTP 连接：{error}"))?;
     tokio::time::timeout(CONNECT_TIMEOUT, channel.request_subsystem(true, "sftp"))
         .await
-        .map_err(|_| "请求 SFTP 子系统超时".to_string())?
-        .map_err(|error| format!("服务器拒绝 SFTP 子系统：{error}"))?;
+        .map_err(|_| "SFTP 连接超时".to_string())?
+        .map_err(|error| format!("服务器拒绝 SFTP 连接：{error}"))?;
     let sftp = tokio::time::timeout(
         CONNECT_TIMEOUT,
         SftpSession::new_with_config(
@@ -993,12 +993,12 @@ async fn connect(
         ),
     )
     .await
-    .map_err(|_| "SFTP 握手超时".to_string())?
-    .map_err(|error| format!("SFTP 握手失败：{error}"))?;
+    .map_err(|_| "SFTP 连接超时".to_string())?
+    .map_err(|error| format!("SFTP 连接失败：{error}"))?;
     let home = sftp
         .canonicalize(".")
         .await
-        .map_err(|error| format!("无法解析远端 Home：{error}"))?;
+        .map_err(|error| format!("无法解析远端主目录：{error}"))?;
     let requested = connection.remote_dir.trim();
     let path = if requested.is_empty() || requested == "." {
         home
@@ -1195,8 +1195,7 @@ async fn collect_monitor(
     let output = exec_capture(handle, &command, monitor::MONITOR_TIMEOUT).await?;
     match monitor::parse_metrics(&output, prefix) {
         Err(MonitorError::NoOutput) => Err(MonitorError::Unsupported(
-            "远端 shell 无法执行 POSIX 性能采集脚本（需要 Linux /proc 与常见 POSIX 工具）；SFTP 与终端不受影响。"
-                .to_string(),
+            "服务器不支持性能监控（需要 Linux 的 /proc）。".to_string(),
         )),
         result => result,
     }
@@ -1275,9 +1274,7 @@ async fn exec_capture(
         ));
     }
     if overflow {
-        return Err(MonitorError::Command(
-            "远端采集输出超过 256 KiB".to_string(),
-        ));
+        return Err(MonitorError::Command("性能数据过大".to_string()));
     }
     if let Some(code) = exit_status
         && code != 0
@@ -1285,14 +1282,11 @@ async fn exec_capture(
         let output = String::from_utf8_lossy(&stdout);
         if !output.contains(monitor::MARKER_PREFIX) {
             return Err(MonitorError::Unsupported(
-                "远端 shell 无法执行 POSIX 性能采集脚本（需要 Linux /proc 与常见 POSIX 工具）；SFTP 与终端不受影响。"
-                    .to_string(),
+                "服务器不支持性能监控（需要 Linux 的 /proc）。".to_string(),
             ));
         }
         return Err(match code {
-            126 | 127 => MonitorError::Unsupported(
-                "远端缺少必要的 POSIX 采集命令；SFTP 与终端不受影响。".to_string(),
-            ),
+            126 | 127 => MonitorError::Unsupported("远端缺少必要的采集命令。".to_string()),
             _ => MonitorError::Command(format!("远端采集命令执行失败（退出码 {code}）")),
         });
     }
@@ -1307,9 +1301,7 @@ fn map_monitor_error(error: russh::Error) -> MonitorError {
         russh::Error::ChannelOpenFailure(
             russh::ChannelOpenFailure::AdministrativelyProhibited
             | russh::ChannelOpenFailure::ResourceShortage,
-        ) => MonitorError::Unsupported(
-            "服务器限制了并发 SSH 通道（MaxSessions），无法采集性能数据。".to_string(),
-        ),
+        ) => MonitorError::Unsupported("服务器限制了并发连接，无法采集性能数据。".to_string()),
         russh::Error::Disconnect
         | russh::Error::HUP
         | russh::Error::ConnectionTimeout
@@ -1317,7 +1309,7 @@ fn map_monitor_error(error: russh::Error) -> MonitorError {
         | russh::Error::InactivityTimeout
         | russh::Error::SendError
         | russh::Error::IO(_) => {
-            MonitorError::Disconnected("SSH 连接已断开，请重新打开远程窗口".to_string())
+            MonitorError::Disconnected("SSH 连接已断开，需重新打开远程窗口".to_string())
         }
         russh::Error::RequestDenied => {
             MonitorError::Unsupported("服务器拒绝执行监控命令".to_string())
@@ -1369,9 +1361,9 @@ async fn read_text(sftp: &SftpSession, path: &str) -> Result<String, String> {
         return Err("文件超过 8 MB".to_string());
     }
     if bytes.iter().take(8192).any(|byte| *byte == 0) {
-        return Err("这看起来是二进制文件".to_string());
+        return Err("不支持二进制文件".to_string());
     }
-    let text = String::from_utf8(bytes).map_err(|_| "目前只支持 UTF-8 文本".to_string())?;
+    let text = String::from_utf8(bytes).map_err(|_| "仅支持 UTF-8 文本".to_string())?;
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }
 

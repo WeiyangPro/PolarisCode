@@ -2029,7 +2029,7 @@ impl ElyCodeApp {
             return;
         }
         if self.docs[ix].pinned {
-            self.set_notice("固定的标签页不能关闭，请先取消固定", false, cx);
+            self.set_notice("固定的标签页不能关闭，需先取消固定", false, cx);
             return;
         }
         if self.docs[ix].dirty {
@@ -2456,7 +2456,7 @@ impl ElyCodeApp {
         } else if let Some(root) = &self.workspace {
             self.open_path(root.join(path), window, cx, false, true);
         } else {
-            self.set_notice("请先打开一个文件夹", false, cx);
+            self.set_notice("未打开文件夹", false, cx);
         }
     }
 
@@ -3164,7 +3164,7 @@ impl ElyCodeApp {
             .or_else(|| text.split_once(','))
             .map_or((text, None), |(line, column)| (line, Some(column)));
         let Ok(line) = line_text.trim().parse::<usize>() else {
-            self.set_notice("请输入有效的行号", true, cx);
+            self.set_notice("行号无效", true, cx);
             return;
         };
         if line == 0 {
@@ -3175,7 +3175,7 @@ impl ElyCodeApp {
             Some(column) => match column.trim().parse::<usize>() {
                 Ok(column) if column > 0 => Some(column),
                 _ => {
-                    self.set_notice("请输入有效的列号", true, cx);
+                    self.set_notice("列号无效", true, cx);
                     return;
                 }
             },
@@ -3205,7 +3205,7 @@ impl ElyCodeApp {
     /// 打开工作区搜索。
     fn open_workspace_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.workspace.is_none() {
-            self.set_notice("请先打开一个文件夹", false, cx);
+            self.set_notice("未打开文件夹", false, cx);
             return;
         }
         if self.search.is_none() {
@@ -3334,7 +3334,7 @@ impl ElyCodeApp {
             return true;
         }
         let Some(root) = self.workspace.clone() else {
-            self.set_notice("请先打开一个文件夹", false, cx);
+            self.set_notice("未打开文件夹", false, cx);
             return false;
         };
         let files: Vec<String> = self.files.iter().map(|path| path.to_string()).collect();
@@ -3547,13 +3547,7 @@ impl ElyCodeApp {
             Ok(session) => session,
             Err(error) => {
                 self.lsp_failed = true;
-                self.set_notice(
-                    format!(
-                        "无法启动语言服务器“{command}”：{error}。Rust 可运行 rustup component add rust-analyzer。"
-                    ),
-                    true,
-                    cx,
-                );
+                self.set_notice(format!("无法启动语言服务器“{command}”：{error}"), true, cx);
                 return false;
             }
         };
@@ -3829,7 +3823,7 @@ impl ElyCodeApp {
             }
             LspRequest::Hover { path } => {
                 let Some(text) = result.as_ref().and_then(hover_text) else {
-                    self.set_notice("这里没有悬停信息", false, cx);
+                    self.set_notice("没有悬停信息", false, cx);
                     return;
                 };
                 if self.active_path().as_deref() != Some(path.as_path()) {
@@ -3963,7 +3957,7 @@ impl ElyCodeApp {
             )
         };
         let Some(path) = path else {
-            self.set_notice("未命名文档暂时没有补全", false, cx);
+            self.set_notice("未命名文档没有补全", false, cx);
             return;
         };
         self.open_local_completion(path.clone(), head, word_start, &text, &prefix, cx);
@@ -4145,7 +4139,7 @@ impl ElyCodeApp {
             return;
         }
         if !self.lsp_initialized {
-            self.set_notice("语言服务器正在初始化，请稍后再试", false, cx);
+            self.set_notice("语言服务器正在初始化", false, cx);
             return;
         }
         let (line, character) = lsp::position_of(&text, head);
@@ -4697,7 +4691,7 @@ impl ElyCodeApp {
 
     fn open_quick_open(&mut self, cx: &mut Context<Self>) {
         if self.workspace.is_none() {
-            self.set_notice("请先打开一个文件夹", false, cx);
+            self.set_notice("未打开文件夹", false, cx);
             return;
         }
         self.pending_focus = false;
@@ -5245,23 +5239,12 @@ impl ElyCodeApp {
                     .px_3()
                     .pb_6()
                     .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .pb_2()
-                            .child(
-                                div()
-                                    .text_size(text_sm)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("未打开文件夹"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(text_xs)
-                                    .text_color(colors.fg_subtle)
-                                    .child("打开文件、文件夹，或新建一个文本文件。"),
-                            ),
+                        div().flex().flex_col().gap_1().pb_2().child(
+                            div()
+                                .text_size(text_sm)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("未打开文件夹"),
+                        ),
                     )
                     .child(action(
                         IconName::FileText,
@@ -5280,14 +5263,7 @@ impl ElyCodeApp {
                         "新建文本文件…",
                         false,
                         Self::create_text_file,
-                    ))
-                    .child(
-                        div()
-                            .pt_2()
-                            .text_size(text_xs)
-                            .text_color(colors.fg_subtle)
-                            .child("也可以从左上角的最近项目入口切换。"),
-                    ),
+                    )),
             )
             .into_any_element()
     }
@@ -5615,7 +5591,7 @@ impl ElyCodeApp {
                     div()
                         .text_size(text_xs)
                         .text_color(colors.fg_subtle)
-                        .child("粘贴 OpenSSH、PEM/PKCS#8 或 PuTTY PPK 私钥后保存到本机密钥库。"),
+                        .child("支持 OpenSSH、PKCS#1/PKCS#8 和 PuTTY PPK 格式。"),
                 )
                 .child(
                     Button::new("remote-key-empty-new", "新建密钥")
@@ -5759,13 +5735,12 @@ impl ElyCodeApp {
                 self.settings.remote_keys.first().map(|key| key.id.clone()),
             ),
         };
-        let name = Self::text_field(window, cx, name, "例如：生产服务器");
+        let name = Self::text_field(window, cx, name, "生产服务器");
         let host = Self::text_field(window, cx, host, "主机名或 IP");
         let port = Self::text_field(window, cx, port, "22");
         let username = Self::text_field(window, cx, username, "登录用户名");
-        let remote_dir = Self::text_field(window, cx, remote_dir, "远端目录（默认 Home）");
-        let test_secret =
-            Self::password_field(window, cx, String::new(), "测试密码或私钥口令（仅本次）");
+        let remote_dir = Self::text_field(window, cx, remote_dir, "远端目录（默认主目录）");
+        let test_secret = Self::password_field(window, cx, String::new(), "测试密码或私钥口令");
         self.overlay = Overlay::RemoteForm(RemoteFormUi {
             editing_id,
             name,
@@ -5829,79 +5804,81 @@ impl ElyCodeApp {
                 .text_color(colors.danger)
                 .child(message)
         });
-        let card =
-            div()
-                .id("remote-key-form-card")
-                .w(px(620.0))
-                .max_h(px(500.0))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .p_5()
-                .rounded(radius)
-                .bg(colors.overlay)
-                .border_1()
-                .border_color(colors.border)
-                .shadow(shadow)
-                .text_color(colors.fg)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .text_size(theme.text_size(TextSize::Lg))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("新建 SSH 密钥"),
-                )
-                .child(
-                    div()
-                        .text_size(text_xs)
-                        .text_color(colors.fg_subtle)
-                        .child("私钥只保存在本机密钥库，不会写入设置文件；连接时才会读取。"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(text_xs)
-                                .text_color(colors.fg_muted)
-                                .child("密钥名称"),
-                        )
-                        .child(div().w_full().child(Input::new(&name))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .text_size(text_xs)
-                                .text_color(colors.fg_muted)
-                                .child("私钥内容"),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .font_family(theme.mono_family.clone())
-                                .child(Input::new(&secret)),
-                        ),
-                )
-                .child(div().text_size(text_xs).text_color(colors.fg_subtle).child(
-                    "支持 OpenSSH、PKCS#1/PKCS#8 和 PuTTY PPK；带口令的私钥会在连接时询问。",
-                ))
-                .children(error_box)
-                .child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap_1()
-                        .pt_1()
-                        .child(cancel)
-                        .child(save),
-                );
+        let card = div()
+            .id("remote-key-form-card")
+            .w(px(620.0))
+            .max_h(px(500.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_color(colors.fg)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Lg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("新建 SSH 密钥"),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_subtle)
+                    .child("私钥保存在本机密钥库。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_muted)
+                            .child("密钥名称"),
+                    )
+                    .child(div().w_full().child(Input::new(&name))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_muted)
+                            .child("私钥内容"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .font_family(theme.mono_family.clone())
+                            .child(Input::new(&secret)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_subtle)
+                    .child("支持 OpenSSH、PKCS#1/PKCS#8 和 PuTTY PPK。"),
+            )
+            .children(error_box)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1()
+                    .pt_1()
+                    .child(cancel)
+                    .child(save),
+            );
         let dismiss = cx.entity();
         Backdrop::new("remote-key-form-scrim")
             .on_dismiss(move |_, cx| {
@@ -5962,7 +5939,7 @@ impl ElyCodeApp {
                 };
                 if auth == RemoteAuthChoice::Key && first_key.is_none() {
                     let _ = this.update(cx, |this, cx| {
-                        this.set_notice("请先在密钥页新建密钥", true, cx);
+                        this.set_notice("没有可用的私钥，需在密钥页新建密钥。", true, cx);
                     });
                 }
                 let _ = this.update(cx, |this, cx| {
@@ -6086,21 +6063,6 @@ impl ElyCodeApp {
                 .child(generate_key)
         } else {
             div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(
-                    div()
-                        .text_size(text_xs)
-                        .text_color(colors.fg_muted)
-                        .child("密码不会保存"),
-                )
-                .child(
-                    div()
-                        .text_size(text_xs)
-                        .text_color(colors.fg_subtle)
-                        .child("连接时输入密码；远程终端由系统 ssh 再次询问。"),
-                )
         };
         let result = test_result.map(|(message, error)| {
             div()
@@ -6146,7 +6108,7 @@ impl ElyCodeApp {
                 div()
                     .text_size(text_xs)
                     .text_color(colors.fg_subtle)
-                    .child("密码和私钥口令只留在内存中，不写入设置文件。"),
+                    .child("密码和私钥口令不会保存。"),
             )
             .child(field("连接名称", name))
             .child(field("服务器", host))
@@ -6180,11 +6142,11 @@ impl ElyCodeApp {
                         div()
                             .text_size(text_xs)
                             .text_color(colors.fg_muted)
-                            .child("测试用密码 / 口令（不保存；未加密私钥可留空）"),
+                            .child("测试密码 / 口令"),
                     )
                     .child(div().w_full().child(PasswordInput::new(&test_secret)))
             }))
-            .child(field("远端初始目录（留空为 Home）", remote_dir))
+            .child(field("远端初始目录（留空为主目录）", remote_dir))
             .children(result)
             .child(
                 div()
@@ -6236,7 +6198,7 @@ impl ElyCodeApp {
                             .iter()
                             .any(|key| &key.id == key_id)
                     })
-                    .ok_or_else(|| "请选择一个私钥".to_string())?;
+                    .ok_or_else(|| "未选择私钥".to_string())?;
                 RemoteAuth::Key { key_id }
             }
         };
@@ -6335,7 +6297,7 @@ impl ElyCodeApp {
                     if value.is_empty() {
                         if let Overlay::RemoteForm(form) = &mut self.overlay {
                             form.testing = false;
-                            form.test_result = Some(("请输入测试用私钥口令".to_string(), true));
+                            form.test_result = Some(("未填写测试私钥口令".to_string(), true));
                         }
                         cx.notify();
                         return;
@@ -6352,7 +6314,7 @@ impl ElyCodeApp {
                 if value.is_empty() {
                     if let Overlay::RemoteForm(form) = &mut self.overlay {
                         form.testing = false;
-                        form.test_result = Some(("请输入测试用密码".to_string(), true));
+                        form.test_result = Some(("未填写测试密码".to_string(), true));
                     }
                     cx.notify();
                     return;
@@ -6442,7 +6404,7 @@ impl ElyCodeApp {
         } else {
             self.overlay = Overlay::None;
         }
-        let name = Self::text_field(window, cx, String::new(), "例如：生产服务器");
+        let name = Self::text_field(window, cx, String::new(), "生产服务器");
         let secret = Self::multiline_field(
             window,
             cx,
@@ -6524,7 +6486,7 @@ impl ElyCodeApp {
         };
         if let Some(existing) = RemoteKey::find_duplicate(&self.settings.remote_keys, &key) {
             let _ = std::fs::remove_file(key.path());
-            self.set_remote_key_error(format!("这把私钥已存在：{}", existing.name), cx);
+            self.set_remote_key_error(format!("已存在相同的私钥：{}", existing.name), cx);
             return;
         }
 
@@ -6585,7 +6547,7 @@ impl ElyCodeApp {
             .iter()
             .any(|connection| connection.auth.key_id() == Some(id))
         {
-            self.set_notice("这个密钥仍被连接引用，不能删除", true, cx);
+            self.set_notice("密钥仍被连接使用，无法删除", true, cx);
             return;
         }
         let Some(key) = self
@@ -6613,7 +6575,7 @@ impl ElyCodeApp {
             self.overlay = Overlay::None;
             self.overlay_window = None;
             self.pending_focus = true;
-            self.set_notice("这个密钥仍被连接引用，不能删除", true, cx);
+            self.set_notice("密钥仍被连接使用，无法删除", true, cx);
             return;
         }
         let file = managed_key_file(&key);
@@ -6681,11 +6643,11 @@ impl ElyCodeApp {
                 })
         };
         let message = if deletes_file {
-            "将删除密钥记录，并永久删除本机密钥库中的私钥文件。此操作无法撤销。"
+            "密钥记录和密钥库文件将被永久删除，无法撤销。"
         } else if key.managed {
-            "将删除密钥记录；密钥库文件当前不存在或不可访问，不会删除其他磁盘文件。"
+            "将删除密钥记录；密钥库文件不可访问，不会删除其他文件。"
         } else {
-            "将只删除密钥记录，磁盘上的私钥文件会保留。"
+            "将只删除密钥记录，密钥文件保留。"
         };
         let card = div()
             .w(px(500.0))
@@ -6750,16 +6712,12 @@ impl ElyCodeApp {
             && key.fingerprint != inspection.fingerprint;
         if fingerprint_mismatch && key.managed {
             return Err(format!(
-                "私钥文件与密钥记录不一致（记录 {}，文件 {}）。本机密钥库文件可能已被替换；请恢复原文件，或在密钥页新建密钥并粘贴当前私钥。",
+                "私钥文件与密钥记录不一致（记录 {}，文件 {}）。密钥库文件可能已被替换，需恢复原文件或重新添加私钥。",
                 key.fingerprint, inspection.fingerprint
             ));
         }
         if fingerprint_mismatch {
-            self.set_notice(
-                "密钥文件与旧记录不一致，已更新为当前文件的指纹；请确认文件来源。",
-                true,
-                cx,
-            );
+            self.set_notice("密钥文件与旧记录不一致，已更新指纹。", true, cx);
         }
         let mut changed = false;
         if let Some(item) = self
@@ -6809,7 +6767,7 @@ impl ElyCodeApp {
                     connection,
                     None,
                     "输入 SSH 密码",
-                    "密码只用于本次连接，不会保存。",
+                    "密码不会保存。",
                     false,
                     window,
                     cx,
@@ -6823,7 +6781,7 @@ impl ElyCodeApp {
                     .find(|key| &key.id == key_id)
                     .cloned()
                 else {
-                    self.set_notice("这个连接引用的私钥已经不在密钥库中", true, cx);
+                    self.set_notice("连接引用的私钥不在密钥库中", true, cx);
                     return;
                 };
                 match self.inspect_remote_key_for_connect(&key, cx) {
@@ -6831,7 +6789,7 @@ impl ElyCodeApp {
                         connection,
                         Some(key.path()),
                         "输入私钥口令",
-                        "私钥口令只用于本次连接，不会保存。",
+                        "口令不会保存。",
                         false,
                         window,
                         cx,
@@ -6861,7 +6819,7 @@ impl ElyCodeApp {
                     connection,
                     None,
                     "测试 SSH 密码",
-                    "只验证 SSH 登录，不会打开远程窗口；密码不会写入设置。",
+                    "仅测试 SSH 登录。",
                     true,
                     window,
                     cx,
@@ -6875,7 +6833,7 @@ impl ElyCodeApp {
                     .find(|key| &key.id == key_id)
                     .cloned()
                 else {
-                    self.set_notice("这个连接引用的私钥已经不在密钥库中", true, cx);
+                    self.set_notice("连接引用的私钥不在密钥库中", true, cx);
                     return;
                 };
                 match self.inspect_remote_key_for_connect(&key, cx) {
@@ -6883,7 +6841,7 @@ impl ElyCodeApp {
                         connection,
                         Some(key.path()),
                         "测试私钥口令",
-                        "只验证 SSH 登录，不会打开远程窗口；口令不会写入设置。",
+                        "仅测试 SSH 登录。",
                         true,
                         window,
                         cx,
@@ -7007,7 +6965,7 @@ impl ElyCodeApp {
                 let secret = input_for_connect.read(cx).text().to_string();
                 let _ = this.update(cx, |this, cx| {
                     if secret.is_empty() {
-                        this.set_notice("请输入密码或私钥口令", true, cx);
+                        this.set_notice("未输入密码或口令", true, cx);
                         return;
                     }
                     this.overlay = Overlay::None;
@@ -8117,11 +8075,7 @@ impl ElyCodeApp {
         self.custom_theme_ui = None;
         self.apply_active_theme(cx);
         self.persist();
-        self.set_notice(
-            "已恢复 Ely 主题（按当前系统选择 Ely Light / Ely Dark）",
-            false,
-            cx,
-        );
+        self.set_notice("已恢复 Ely 主题", false, cx);
     }
 
     fn set_ui_font(&mut self, family: String, cx: &mut Context<Self>) {
@@ -8623,17 +8577,7 @@ impl ElyCodeApp {
                 .py_16()
                 .text_color(colors.fg_muted)
                 .child(Icon::new(IconName::Puzzle).size(IconSize::Lg))
-                .child(
-                    div()
-                        .text_size(text_sm)
-                        .child("还没有用户插件。导入一个 JSON 插件文件开始扩展语言。"),
-                )
-                .child(
-                    div()
-                        .text_size(text_xs)
-                        .text_color(colors.fg_subtle)
-                        .child("插件格式见项目内的 docs/syntax-plugins.md。"),
-                )
+                .child(div().text_size(text_sm).child("还没有用户插件。"))
                 .into_any_element()
         } else {
             div()
@@ -8847,7 +8791,7 @@ impl ElyCodeApp {
         };
         let main_grid = self.theme_grid(cx);
         let theme_section = SettingsSection::new("主题")
-            .description("主题自身决定明暗；选中哪套主题，界面就使用它自带的浅色或深色。")
+            .description("主题自带明暗模式。")
             .row(
                 div()
                     .flex()
@@ -8863,7 +8807,7 @@ impl ElyCodeApp {
             )
             .row(
                 SettingsRow::new("恢复 Ely 主题")
-                    .description("按当前系统外观选择 Ely Light 或 Ely Dark。")
+                    .description("跟随系统外观。")
                     .control(restore),
             );
         let glass = {
@@ -8911,39 +8855,33 @@ impl ElyCodeApp {
             })
         };
         let background_section = SettingsSection::new("窗口与背景")
-            .description("毛玻璃会让标题栏、侧栏、编辑区、标签栏和状态栏一起透出桌面。")
+            .description("窗口整体透出桌面。")
             .row(
                 SettingsRow::new("毛玻璃")
-                    .description("Windows 10 使用 Acrylic；关闭后窗口与所有面板恢复不透明。")
+                    .description("关闭后窗口恢复不透明。")
                     .control(glass),
             )
             .row(
-                SettingsRow::new("背景图片")
-                    .description("图片会显示在界面后面，编辑区也会透出它。")
-                    .control(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .max_w(px(360.0))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(text_xs)
-                                    .text_color(colors.fg_subtle)
-                                    .child(background),
-                            )
-                            .child(choose_background)
-                            .child(clear_background),
-                    ),
+                SettingsRow::new("背景图片").control(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .max_w(px(360.0))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(text_xs)
+                                .text_color(colors.fg_subtle)
+                                .child(background),
+                        )
+                        .child(choose_background)
+                        .child(clear_background),
+                ),
             )
-            .row(
-                SettingsRow::new("背景不透明度")
-                    .description("数值越高，背景图片和半透明面板越明显。")
-                    .control(div().w(px(280.0)).child(opacity)),
-            );
+            .row(SettingsRow::new("背景不透明度").control(div().w(px(280.0)).child(opacity)));
         let mut body = div().flex().flex_col().gap_6().child(theme_section);
         if let Some(editor) = self.custom_theme_editor(cx) {
             body = body.child(editor);
@@ -9091,24 +9029,18 @@ impl ElyCodeApp {
                 });
             })
         };
-        let startup_section = SettingsSection::new("启动")
-            .description("设置下次启动编辑器时恢复工作进度，还是停留在首页。")
-            .row(
-                SettingsRow::new("启动时")
-                    .description(match self.settings.startup {
-                        StartupMode::LastWork => {
-                            "打开上次的目录或独立文件，并恢复文件标签和活动标签。".to_string()
-                        }
-                        StartupMode::Home => {
-                            "不打开工作环境和标签，显示首页，并默认折叠资源管理器。".to_string()
-                        }
-                    })
-                    .control(div().w(px(240.0)).child(startup)),
-            );
+        let startup_section = SettingsSection::new("启动").row(
+            SettingsRow::new("启动时")
+                .description(match self.settings.startup {
+                    StartupMode::LastWork => "恢复上次打开的目录、文件和标签。".to_string(),
+                    StartupMode::Home => "显示首页，资源管理器默认折叠。".to_string(),
+                })
+                .control(div().w(px(240.0)).child(startup)),
+        );
         let fonts = SettingsSection::new("字体")
             .row(
                 SettingsRow::new("界面字体")
-                    .description("标题、侧栏、标签和状态栏使用的字体。")
+                    .description("界面文字使用的字体。")
                     .control(
                         div()
                             .w(px(360.0))
@@ -9121,7 +9053,7 @@ impl ElyCodeApp {
             )
             .row(
                 SettingsRow::new("代码字体")
-                    .description("编辑器正文和行号使用的等宽字体。")
+                    .description("代码使用的等宽字体。")
                     .control(
                         div()
                             .w(px(360.0))
@@ -9135,7 +9067,7 @@ impl ElyCodeApp {
             .row(
                 SettingsRow::new("界面字号")
                     .description(format!(
-                        "界面基准字号，当前 {} px；会影响整个界面。",
+                        "界面基准字号，当前 {} px。",
                         self.settings.ui_font_px as i32
                     ))
                     .control(ui_size),
@@ -9143,30 +9075,29 @@ impl ElyCodeApp {
             .row(
                 SettingsRow::new("代码字号")
                     .description(format!(
-                        "编辑器正文与行号的绝对字号，当前 {} px。",
+                        "编辑器正文与行号的字号，当前 {} px。",
                         self.settings.editor_font_px as i32
                     ))
                     .control(editor_size),
             );
         let cursor = SettingsSection::new("光标")
-            .description("ELYTerminal 风格的 90ms smoothstep 滑动与拖尾光晕。")
             .row(
                 SettingsRow::new("光标滑动")
-                    .description("移动光标时让它平滑滑到新的行列；关闭后立即跳转。")
+                    .description("光标平滑移动到新位置，关闭后立即跳转。")
                     .control(glide),
             )
             .row(
                 SettingsRow::new("光标拖尾")
-                    .description("滑动后留下短暂的光晕尾迹。")
+                    .description("光标移动后显示短暂尾迹。")
                     .control(trail),
             );
         let scrolling = SettingsSection::new("滚动").row(
             SettingsRow::new("平滑滚动")
-                .description("滚轮以 130ms 缓动滚动；关闭后恢复逐格跳转。")
+                .description("滚轮滚动带缓动效果，关闭后逐格滚动。")
                 .control(smooth),
         );
         let language = SettingsSection::new("语言服务")
-            .description("当前只接入 Rust 的 rust-analyzer。")
+            .description("为 Rust 提供代码补全与诊断。")
             .row(
                 SettingsRow::new("语言服务器")
                     .description(format!("启动命令：{}", self.settings.lsp_command))
@@ -9334,7 +9265,7 @@ impl ElyCodeApp {
             .child(SettingsRow::new("名称").control(div().w_full().child(Input::new(&name))))
             .child(
                 SettingsRow::new("删除")
-                    .description("删除后使用它的主题回到 Ely Dark。")
+                    .description("删除后主题恢复为 Ely Dark。")
                     .control(delete),
             );
         let right = div()
@@ -9376,7 +9307,7 @@ impl ElyCodeApp {
                 div()
                     .text_size(text_xs)
                     .text_color(colors.fg_muted)
-                    .child("选中文字会应用在选中项、主按钮、开关等强调色元素上。"),
+                    .child("用于选中项和强调色元素。"),
             );
         Some(
             div()
@@ -9388,12 +9319,7 @@ impl ElyCodeApp {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(heading("自定义主题".into()))
-                        .child(
-                            div().text_size(text_xs).text_color(colors.fg_muted).child(
-                                "左侧是完整 UI 预览，右侧是颜色槽和颜色选择器，两边保持平衡。",
-                            ),
-                        ),
+                        .child(heading("自定义主题".into())),
                 )
                 .child(
                     div()
@@ -9493,12 +9419,10 @@ impl ElyCodeApp {
         let radius = theme.radius(Radius::Xl);
         let text_xs = theme.text_size(TextSize::Xs);
         let (title, hint) = match kind {
-            PromptKind::GoToLine => ("跳转到行", "输入行号，或“行:列”，例如 42 或 42:8。"),
-            PromptKind::NewFile { .. } => ("新建文件", "输入文件名；文件会创建在所选文件夹内。"),
-            PromptKind::NewFolder { .. } => {
-                ("新建文件夹", "输入文件夹名；文件夹会创建在所选文件夹内。")
-            }
-            PromptKind::Rename { .. } => ("重命名", "输入新的名称；不能包含路径分隔符。"),
+            PromptKind::GoToLine => ("跳转到行", "行号或“行:列”，例如 42 或 42:8。"),
+            PromptKind::NewFile { .. } => ("新建文件", "文件将创建在所选文件夹内。"),
+            PromptKind::NewFolder { .. } => ("新建文件夹", "文件夹将创建在所选文件夹内。"),
+            PromptKind::Rename { .. } => ("重命名", "不能包含路径分隔符。"),
         };
         let this = cx.entity();
         let cancel = {
@@ -10215,9 +10139,12 @@ impl ElyCodeApp {
                     .text_color(colors.fg_muted)
                     .child(project.path),
             )
-            .child(div().text_size(text_xs).text_color(colors.fg_subtle).child(
-                "会关闭所有标签页并回到未打开状态；最近项目历史仍保留，磁盘文件不会被删除。",
-            ))
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_subtle)
+                    .child("关闭所有标签页；磁盘文件不受影响，仍可从最近项目打开。"),
+            )
             .when(dirty > 0, |card| {
                 card.child(
                     div()
@@ -10227,9 +10154,7 @@ impl ElyCodeApp {
                         .py_2()
                         .text_size(text_xs)
                         .text_color(colors.danger)
-                        .child(format!(
-                            "有 {dirty} 个标签页存在未保存修改；继续退出会丢失这些修改。"
-                        )),
+                        .child(format!("有 {dirty} 个标签页未保存，继续退出会丢失修改。")),
                 )
             })
             .child(
@@ -10330,9 +10255,9 @@ impl ElyCodeApp {
                     .text_size(text_xs)
                     .text_color(colors.fg_subtle)
                     .child(if is_dir {
-                        "文件夹及其中内容会进入系统回收站，不会直接永久删除。"
+                        "文件夹及其中内容会移到回收站。"
                     } else {
-                        "文件会进入系统回收站，不会直接永久删除。"
+                        "文件会移到回收站。"
                     }),
             )
             .when(dirty > 0, |card| {
@@ -10344,9 +10269,7 @@ impl ElyCodeApp {
                         .py_2()
                         .text_size(text_xs)
                         .text_color(colors.danger)
-                        .child(format!(
-                            "有 {dirty} 个相关文档有未保存修改；继续删除会关闭这些文档并丢失未保存内容。"
-                        )),
+                        .child(format!("有 {dirty} 个相关文档未保存，继续删除会丢失修改。")),
                 )
             })
             .child(
@@ -10377,7 +10300,6 @@ impl ElyCodeApp {
         let shadow = theme.elevation(Elevation::Modal);
         let radius = theme.radius(Radius::Xl);
         let text_sm = theme.text_size(TextSize::Sm);
-        let text_xs = theme.text_size(TextSize::Xs);
         let this = cx.entity();
         let save = {
             let this = this.clone();
@@ -10429,12 +10351,6 @@ impl ElyCodeApp {
                     .text_size(text_sm)
                     .text_color(colors.fg_muted)
                     .child("不保存直接关闭会丢失这些修改。"),
-            )
-            .child(
-                div()
-                    .text_size(text_xs)
-                    .text_color(colors.fg_subtle)
-                    .child("未命名文档会先要求选择保存路径。"),
             )
             .child(
                 div()
