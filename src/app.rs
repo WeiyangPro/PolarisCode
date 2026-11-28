@@ -10450,9 +10450,10 @@ impl ElyCodeApp {
                         div()
                             .w(px(360.0))
                             .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(ui_font)
+                            .flex_col()
+                            .items_end()
+                            .gap_1()
+                            .child(div().w_full().min_w_0().overflow_hidden().child(ui_font))
                             .child(reset_ui),
                     ),
             )
@@ -10463,9 +10464,10 @@ impl ElyCodeApp {
                         div()
                             .w(px(360.0))
                             .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(mono_font)
+                            .flex_col()
+                            .items_end()
+                            .gap_1()
+                            .child(div().w_full().min_w_0().overflow_hidden().child(mono_font))
                             .child(reset_mono),
                     ),
             )
