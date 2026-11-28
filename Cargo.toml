@@ -20,6 +20,10 @@ jiff = "0.2"
 # SSH / SFTP 远程连接；纯 Rust 客户端，不链接 libssh2。
 russh = { version = "0.63.1", default-features = false, features = ["ring", "rsa", "flate2"] }
 russh-sftp = "2.3"
+# 数据库连接：SQLite / PostgreSQL / MySQL 通过 SQLx；其他 SQL 通过系统 ODBC 驱动。
+sqlx = { version = "0.9.1", default-features = false, features = ["any", "runtime-tokio", "tls-rustls-ring-native-roots", "sqlite", "postgres", "mysql"] }
+odbc-api = { version = "30.1", default-features = false, features = ["odbc_version_3_80"] }
+percent-encoding = "2"
 # SFTP 后台任务。
 tokio = { version = "1", features = ["full"] }
 async-channel = "2"
@@ -42,3 +46,7 @@ all = { level = "warn", priority = -1 }
 [dev-dependencies]
 # 仅测试运行时生成临时 OpenSSH 私钥，产品不会生成密钥。
 rand = "0.10"
+
+[patch."https://github.com/ELY-Open-Source/Ely-GPUI-Components.git"]
+# 本地修补 ConPTY 首帧 resize 丢失：终端布局稳定后再发一次窗口尺寸。
+ely-terminal = { path = "vendor/ely-terminal" }

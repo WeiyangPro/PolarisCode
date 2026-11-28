@@ -33,7 +33,7 @@ use ely_gpui_component::{
     settings::{SettingsRow, SettingsSection},
     shell::{
         ColumnShell, ResizeBorder, ShellColumn, StatusBar, StatusBarItem, WindowControls,
-        drag_region,
+        drag_region, guard_close,
     },
     theme::{
         ActiveTheme, ControlSize, Elevation, IconSize, Mode, Palette, Radius, TextSize, Theme,
@@ -44,13 +44,15 @@ use gpui::{
     ClipboardItem, Context, DispatchPhase, DragMoveEvent, EmptyView, Entity, FocusHandle,
     Focusable, FontWeight, Hsla, IntoElement, KeyBinding, MouseButton, MouseDownEvent, ObjectFit,
     PathPromptOptions, Render, ScrollEvent, ScrollHandle, SharedString, StyleRefinement,
-    Subscription, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    Subscription, TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
     WindowDecorations, WindowId, WindowOptions, actions, canvas, div, img, point, prelude::*, px,
     relative, size,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use serde_json::Value;
 
+use crate::database::{DatabaseConnection, DatabaseEngine};
+use crate::database_view::DatabaseView;
 use crate::remote::{self, RemoteAuth, RemoteConnection, RemoteCredentials, RemoteKey};
 use crate::remote_policy::{
     RECONNECT_ATTEMPTS, RECONNECT_INTERVALS, RECONNECT_UNLIMITED, RemotePolicy,
@@ -86,7 +88,12 @@ impl gpui::Global for SettingsWindowMarker {}
 /// 哪个窗口 id 是独立的语法插件窗口。
 struct SyntaxWindowMarker(WindowId);
 
+/// 全局动作（例如 Ctrl+Q）需要找到主 App 实体来检查活动状态。
+struct AppEntity(WeakEntity<ElyCodeApp>);
+
 impl gpui::Global for SyntaxWindowMarker {}
+
+impl gpui::Global for AppEntity {}
 
 /// 拖拽资源管理器右边缘时携带的拖拽类型；不绘制拖拽浮层。
 #[derive(Clone, Copy)]
@@ -149,6 +156,9 @@ enum Overlay {
     RemoteKeyForm(RemoteKeyFormUi),
     RemoteKeyDelete(RemoteKey),
     RemoteSecret(RemoteSecretUi),
+    DatabaseForm(DatabaseFormUi),
+    DatabaseSecret(DatabaseSecretUi),
+    AppClose(AppCloseInfo),
     CloseTab(usize),
     TreeMenu(TreeMenuUi),
     DeletePath(DeleteTarget),
@@ -305,6 +315,9 @@ enum OverlayKind {
     RemoteKeyForm,
     RemoteKeyDelete,
     RemoteSecret,
+    DatabaseForm,
+    DatabaseSecret,
+    AppClose,
     NewFile,
     NewFolder,
     Rename,
@@ -560,6 +573,67 @@ struct Document {
     _moved: Subscription,
 }
 
+/// 数据库标签页及它的图形工作页。
+struct DatabaseTab {
+    /// 标签页稳定 id。
+    id: SharedString,
+    /// 对应设置中的连接 id。
+    connection_id: String,
+    /// 标签页标题。
+    title: SharedString,
+    /// 图形化数据库工作页。
+    view: Entity<DatabaseView>,
+}
+
+/// 新建或编辑数据库连接的浮层。
+struct DatabaseFormUi {
+    /// 编辑时的连接 id；新建为空。
+    id: Option<String>,
+    /// 数据库类型。
+    engine: DatabaseEngine,
+    /// 显示名称。
+    name: Entity<TextInput>,
+    /// 服务器地址。
+    host: Entity<TextInput>,
+    /// 端口。
+    port: Entity<TextInput>,
+    /// 数据库名。
+    database: Entity<TextInput>,
+    /// 用户名。
+    username: Entity<TextInput>,
+    /// SQLite 文件。
+    file: Entity<TextInput>,
+    /// ODBC 连接字符串。
+    odbc_dsn: Entity<TextInput>,
+    /// 最近一次校验错误。
+    error: Option<SharedString>,
+}
+
+/// 关闭主窗口前统计到的活动状态。
+#[derive(Clone, Copy, Debug, Default)]
+struct AppCloseInfo {
+    /// 有未保存修改的文本文件数。
+    unsaved_text: usize,
+    /// 打开的远程连接窗口数。
+    remote_windows: usize,
+    /// 打开的数据库连接数。
+    databases: usize,
+}
+
+impl AppCloseInfo {
+    fn total(self) -> usize {
+        self.unsaved_text + self.remote_windows + self.databases
+    }
+}
+
+/// 连接数据库前的密码输入。
+struct DatabaseSecretUi {
+    /// 待连接的数据库。
+    connection: DatabaseConnection,
+    /// 密码输入框。
+    input: Entity<TextInput>,
+}
+
 /// 状态栏中的一条通知。
 struct Notice {
     text: SharedString,
@@ -624,6 +698,18 @@ pub struct ElyCodeApp {
     sidebar_panel: SidebarPanel,
     /// 远程连接管理器的“连接 / 密钥”标签页。
     remote_tab: RemoteManagerTab,
+    /// 编辑器区域中的数据库标签页。
+    database_tabs: Vec<DatabaseTab>,
+    /// 当前活动的数据库标签页；有值时编辑器显示数据库而非代码。
+    active_database: Option<usize>,
+    /// 打开数据库标签前活动的代码标签，关闭数据库标签时恢复。
+    last_code_active: Option<usize>,
+    /// 数据库管理器中各类型分组是否展开。
+    database_group_open: [bool; 4],
+    /// 本次运行中缓存过的数据库密码；不写盘。
+    database_secrets: HashMap<String, String>,
+    /// 用户确认关闭后，guard_close 直接放行。
+    force_close: bool,
     /// 拖拽资源管理器右边缘时的起点：鼠标 x 坐标与当时的宽度（px）。
     explorer_drag_start: Option<(f32, f32)>,
     /// 资源管理器当前是文件还是 Git。
@@ -743,6 +829,12 @@ impl ElyCodeApp {
             settings_page: SettingsPage::System,
             sidebar_panel: SidebarPanel::Explorer,
             remote_tab: RemoteManagerTab::Connections,
+            database_tabs: Vec::new(),
+            active_database: None,
+            last_code_active: None,
+            database_group_open: [true; 4],
+            database_secrets: HashMap::new(),
+            force_close: false,
             explorer_drag_start: None,
             explorer_tab: ExplorerTab::Files,
             git: None,
@@ -767,6 +859,7 @@ impl ElyCodeApp {
             notice_serial: 0,
             _appearance: appearance,
         };
+        cx.set_global(AppEntity(cx.entity().downgrade()));
         if let Some(root) = workspace {
             app.load_workspace(root, true, cx);
         }
@@ -860,7 +953,15 @@ impl ElyCodeApp {
             KeyBinding::new("ctrl-q", QuitApp, None),
         ];
         cx.bind_keys(bindings);
-        cx.on_action(|_: &QuitApp, cx| cx.quit());
+        cx.on_action(|_: &QuitApp, cx| {
+            let Some(app) = cx.try_global::<AppEntity>().map(|app| app.0.clone()) else {
+                cx.quit();
+                return;
+            };
+            if app.update(cx, |app, cx| app.request_app_quit(cx)).is_err() {
+                cx.quit();
+            }
+        });
     }
 
     // ---------------------------------------------------------------------
@@ -1534,7 +1635,7 @@ impl ElyCodeApp {
     fn new_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.untitled += 1;
         let n = self.untitled;
-        let title: SharedString = format!("未命名-{n}").into();
+        let title: SharedString = format!("Untitled-{n}").into();
         let id: SharedString = format!("untitled-{n}").into();
         let syntax_path = Rc::new(RefCell::new(String::new()));
         let highlighter_path = syntax_path.clone();
@@ -1621,6 +1722,18 @@ impl ElyCodeApp {
         Some(self.project_record(&path, false))
     }
 
+    /// 标题栏和状态栏的工作区名称；无文件夹时显示已保存的单文件。
+    fn workspace_label(&self) -> String {
+        if let Some(root) = &self.workspace {
+            return folder_name(root);
+        }
+        self.active_path()
+            .as_deref()
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未打开文件夹".to_string())
+    }
+
     /// 用当前记录或稳定回退值构造工作环境显示数据，不写入持久化状态。
     fn project_record(&self, path: &Path, is_dir: bool) -> RecentProject {
         let text = path.to_string_lossy().to_string();
@@ -1664,6 +1777,7 @@ impl ElyCodeApp {
         }
         self.docs.clear();
         self.active = None;
+        self.last_code_active = None;
         self.cursor = (1, 1);
         self.cursor_trail = None;
         self.trail_last = None;
@@ -2103,6 +2217,8 @@ impl ElyCodeApp {
         if ix >= self.docs.len() {
             return;
         }
+        self.active_database = None;
+        self.last_code_active = Some(ix);
         self.active = Some(ix);
         self.scroll_epoch.fetch_add(1, Ordering::Relaxed);
         self.cursor = self.docs[ix].editor.read(cx).position();
@@ -2321,6 +2437,14 @@ impl ElyCodeApp {
         std::fs::write(&path, &text)
             .map_err(|error| format!("无法写入 {}：{error}", path.display()))?;
         let path = std::path::absolute(&path).unwrap_or(path);
+        if self
+            .docs
+            .iter()
+            .enumerate()
+            .any(|(other, doc)| other != ix && doc.path.as_deref() == Some(path.as_path()))
+        {
+            return Err(format!("{} 已在另一个标签页打开", path.display()));
+        }
         let title: SharedString = path
             .file_name()
             .map(|name| name.to_string_lossy().to_string())
@@ -2392,7 +2516,7 @@ impl ElyCodeApp {
     }
 
     /// 新文件默认名；创建和另存为共用，避免两个入口显示不同名字。
-    const DEFAULT_NEW_FILE_NAME: &str = "未命名.txt";
+    const DEFAULT_NEW_FILE_NAME: &str = "Untitled.txt";
 
     /// 选择一个可用的起始目录，优先工作区，其次上次文件夹，最后进程目录。
     fn start_directory(&self) -> PathBuf {
@@ -2474,6 +2598,16 @@ impl ElyCodeApp {
     }
 
     /// 用系统对话框打开文件；没有文件夹时进入单文件工作区，有文件夹时加入当前工作区。
+    /// 空白资源管理器按钮转调通用的系统文件选择器。
+    fn choose_file_from_empty(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_file(cx);
+    }
+
+    /// 空白资源管理器按钮转调通用的系统文件夹选择器。
+    fn choose_folder_from_empty(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.choose_folder(cx);
+    }
+
     fn choose_file(&mut self, cx: &mut Context<Self>) {
         self.choose_file_with(false, cx);
     }
@@ -2506,29 +2640,6 @@ impl ElyCodeApp {
             "打开文件夹",
             "文件夹选择器",
             |this, path, cx| this.switch_workspace_folder(path, cx),
-        );
-    }
-
-    /// 用系统“另存为”对话框创建一个文本文件，创建后打开并加入最近项目。
-    fn create_text_file(&mut self, cx: &mut Context<Self>) {
-        self.pick_new_path(
-            cx,
-            self.start_directory(),
-            Self::DEFAULT_NEW_FILE_NAME.to_string(),
-            "保存对话框",
-            |this, path, cx| {
-                let result = if path.exists() {
-                    Ok(())
-                } else {
-                    std::fs::write(&path, "").map_err(|error| error.to_string())
-                };
-                match result {
-                    Ok(()) => this.queue_open(path, false, cx),
-                    Err(error) => {
-                        this.set_notice(format!("无法创建 {}：{error}", path.display()), true, cx)
-                    }
-                }
-            },
         );
     }
 
@@ -4840,7 +4951,7 @@ impl ElyCodeApp {
             "view.glass" => self.set_glass(!self.settings.glass, window, cx),
             "view.settings" => self.open_settings(window, cx),
             "view.appearance" => self.open_settings_page(SettingsPage::Appearance, window, cx),
-            "app.quit" => cx.quit(),
+            "app.quit" => self.request_app_quit(cx),
             other => log::warn!("命令：没有可执行 {other}"),
         }
     }
@@ -4865,6 +4976,9 @@ impl ElyCodeApp {
             Overlay::RemoteKeyForm(_) => Some(OverlayKind::RemoteKeyForm),
             Overlay::RemoteKeyDelete(_) => Some(OverlayKind::RemoteKeyDelete),
             Overlay::RemoteSecret(_) => Some(OverlayKind::RemoteSecret),
+            Overlay::DatabaseForm(_) => Some(OverlayKind::DatabaseForm),
+            Overlay::DatabaseSecret(_) => Some(OverlayKind::DatabaseSecret),
+            Overlay::AppClose(_) => Some(OverlayKind::AppClose),
             Overlay::TreeMenu(_) => Some(OverlayKind::TreeMenu),
             Overlay::DeletePath(_) => Some(OverlayKind::DeletePath),
             Overlay::ExitProject => Some(OverlayKind::ExitProject),
@@ -4881,6 +4995,11 @@ impl ElyCodeApp {
         // 敏感输入在丢弃 Entity 前先清空，减少撤销历史残留。
         match &mut self.overlay {
             Overlay::RemoteSecret(secret) => {
+                secret.input.update(cx, |input, cx| {
+                    input.set_text(String::new(), cx);
+                });
+            }
+            Overlay::DatabaseSecret(secret) => {
                 secret.input.update(cx, |input, cx| {
                     input.set_text(String::new(), cx);
                 });
@@ -4935,11 +5054,7 @@ impl ElyCodeApp {
         let text_xs = cx.theme().text_size(TextSize::Xs);
         let traffic_inset = cx.theme().traffic_light_inset();
         let translucent = self.translucent();
-        let workspace = self
-            .workspace
-            .as_ref()
-            .map(|root| folder_name(root))
-            .unwrap_or_else(|| "未打开文件夹".to_string());
+        let workspace = self.workspace_label();
         let doc_title = self
             .active
             .and_then(|ix| self.docs.get(ix))
@@ -5245,6 +5360,7 @@ impl ElyCodeApp {
             match self.sidebar_panel {
                 SidebarPanel::Explorer => self.explorer(window, cx),
                 SidebarPanel::Remote => self.remote_manager(window, cx),
+                SidebarPanel::Database => self.database_manager(window, cx),
             }
         } else {
             div().into_any_element()
@@ -5290,7 +5406,7 @@ impl ElyCodeApp {
         let action = |icon: IconName,
                       label: &'static str,
                       primary: bool,
-                      run: fn(&mut Self, &mut Context<Self>)| {
+                      run: fn(&mut Self, &mut Window, &mut Context<Self>)| {
             let this = this.clone();
             div()
                 .id(SharedString::from(format!("explorer-empty-{label}")))
@@ -5317,8 +5433,8 @@ impl ElyCodeApp {
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
-                .on_click(move |_, _, cx| {
-                    let _ = this.update(cx, |this, cx| run(this, cx));
+                .on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| run(this, window, cx));
                 })
                 .child(Icon::new(icon).size(IconSize::Sm).color(if primary {
                     colors.accent
@@ -5367,22 +5483,961 @@ impl ElyCodeApp {
                         IconName::FileText,
                         "打开文件…",
                         false,
-                        Self::choose_file,
+                        Self::choose_file_from_empty,
                     ))
                     .child(action(
                         IconName::FolderOpen,
                         "打开文件夹…",
                         true,
-                        Self::choose_folder,
+                        Self::choose_folder_from_empty,
                     ))
                     .child(action(
                         IconName::FilePlus,
-                        "新建文本文件…",
+                        "新建文本文件",
                         false,
-                        Self::create_text_file,
+                        Self::new_file,
                     )),
             )
             .into_any_element()
+    }
+
+    /// 侧边栏的 SQL 数据库连接管理器。
+    fn database_manager(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let text_xs = cx.theme().text_size(TextSize::Xs);
+        let text_sm = cx.theme().text_size(TextSize::Sm);
+        let radius = cx.theme().radius(Radius::Md);
+        let this = cx.entity();
+        let add = {
+            let this = this.clone();
+            Button::new("database-new", "新建连接")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Primary)
+                .on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.open_database_form(None, window, cx);
+                    });
+                })
+        };
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .h(cx.theme().control_height(ControlSize::Lg))
+            .px_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(text_xs)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.fg_subtle)
+                    .child(Icon::new(IconName::Database).size(IconSize::Xs))
+                    .child("数据库管理"),
+            )
+            .child(add);
+        if self.settings.database_connections.is_empty() {
+            let this = this.clone();
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .h_full()
+                .child(header)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap_3()
+                        .px_4()
+                        .child(
+                            Icon::new(IconName::Database)
+                                .size(IconSize::Lg)
+                                .color(colors.fg_subtle),
+                        )
+                        .child(
+                            div()
+                                .text_size(text_sm)
+                                .text_color(colors.fg_muted)
+                                .child("还没有数据库连接"),
+                        )
+                        .child(
+                            Button::new("database-empty-new", "新建连接")
+                                .size(ControlSize::Sm)
+                                .variant(ButtonVariant::Primary)
+                                .on_click(move |_, window, cx| {
+                                    let _ = this.update(cx, |this, cx| {
+                                        this.open_database_form(None, window, cx);
+                                    });
+                                }),
+                        ),
+                )
+                .into_any_element();
+        }
+        let mut groups = Vec::new();
+        for (engine_index, engine) in DatabaseEngine::ALL.into_iter().enumerate() {
+            let connections: Vec<DatabaseConnection> = self
+                .settings
+                .database_connections
+                .iter()
+                .filter(|connection| connection.engine == engine)
+                .cloned()
+                .collect();
+            if connections.is_empty() {
+                continue;
+            }
+            let open = self.database_group_open[engine_index];
+            let toggle = {
+                let this = this.clone();
+                move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.database_group_open[engine_index] =
+                            !this.database_group_open[engine_index];
+                        cx.notify();
+                    });
+                }
+            };
+            let mut rows = Vec::new();
+            for connection in connections {
+                let connected = self
+                    .database_tabs
+                    .iter()
+                    .any(|tab| tab.connection_id == connection.id);
+                let open_this = this.clone();
+                let open_connection = connection.clone();
+                let edit_this = this.clone();
+                let edit_connection = connection.clone();
+                let remove_this = this.clone();
+                let remove_id = connection.id.clone();
+                let endpoint = connection.endpoint();
+                rows.push(
+                    div()
+                        .id(SharedString::from(format!(
+                            "database-connection-{}",
+                            connection.id
+                        )))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(radius)
+                        .px_2()
+                        .py_1p5()
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(colors.hover))
+                        .on_click(move |_, window, cx| {
+                            let _ = open_this.update(cx, |this, cx| {
+                                this.request_database_connection(
+                                    open_connection.clone(),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        })
+                        .child(
+                            div()
+                                .size(px(28.0))
+                                .rounded(cx.theme().radius(Radius::Sm))
+                                .bg(colors.active)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    Icon::new(if engine.is_file() {
+                                        IconName::FileText
+                                    } else {
+                                        IconName::Database
+                                    })
+                                    .size(IconSize::Sm)
+                                    .color(colors.accent),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_1()
+                                .min_w_0()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(text_sm)
+                                        .text_color(colors.fg)
+                                        .child(connection.name.clone())
+                                        .children(connected.then(|| {
+                                            div().size(px(6.0)).rounded_full().bg(colors.accent)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(text_xs)
+                                        .text_color(colors.fg_subtle)
+                                        .child(endpoint),
+                                ),
+                        )
+                        .child(
+                            IconButton::new(
+                                SharedString::from(format!("database-edit-{}", connection.id)),
+                                IconName::Pencil,
+                            )
+                            .size(ControlSize::Sm)
+                            .variant(ButtonVariant::Ghost)
+                            .tooltip("编辑连接")
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                let _ = edit_this.update(cx, |this, cx| {
+                                    this.open_database_form(
+                                        Some(edit_connection.clone()),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
+                        )
+                        .child(
+                            IconButton::new(
+                                SharedString::from(format!("database-delete-{}", connection.id)),
+                                IconName::Trash2,
+                            )
+                            .size(ControlSize::Sm)
+                            .variant(ButtonVariant::Ghost)
+                            .tooltip("删除连接")
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let _ = remove_this.update(cx, |this, cx| {
+                                    this.delete_database_connection(&remove_id, cx);
+                                });
+                            }),
+                        )
+                        .into_any_element(),
+                );
+            }
+            groups.push(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "database-group-{}",
+                                engine.key()
+                            )))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .cursor_pointer()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_muted)
+                            .hover(|row| row.bg(colors.hover))
+                            .on_click(toggle)
+                            .child(
+                                Icon::new(if open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(IconSize::Xs)
+                                .color(colors.fg_subtle),
+                            )
+                            .child(engine.label()),
+                    )
+                    .children(if open { rows } else { Vec::new() })
+                    .into_any_element(),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .h_full()
+            .child(header)
+            .child(
+                div()
+                    .id("database-connections")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(groups),
+            )
+            .into_any_element()
+    }
+
+    fn open_database_form(
+        &mut self,
+        existing: Option<DatabaseConnection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = existing
+            .as_ref()
+            .map_or(DatabaseEngine::Sqlite, |connection| connection.engine);
+        let name = Self::database_input(
+            window,
+            cx,
+            existing
+                .as_ref()
+                .map_or("", |connection| connection.name.as_str()),
+            "连接名称",
+        );
+        let host = Self::database_input(
+            window,
+            cx,
+            existing
+                .as_ref()
+                .map_or("localhost", |connection| connection.host.as_str()),
+            "服务器地址",
+        );
+        let port = Self::database_input(
+            window,
+            cx,
+            &existing.as_ref().map_or_else(
+                || engine.default_port().to_string(),
+                |connection| connection.port.to_string(),
+            ),
+            "端口",
+        );
+        let database = Self::database_input(
+            window,
+            cx,
+            existing
+                .as_ref()
+                .map_or("", |connection| connection.database.as_str()),
+            "数据库名",
+        );
+        let username = Self::database_input(
+            window,
+            cx,
+            existing
+                .as_ref()
+                .map_or("", |connection| connection.username.as_str()),
+            "用户名",
+        );
+        let file = Self::database_input(
+            window,
+            cx,
+            existing
+                .as_ref()
+                .map_or("", |connection| connection.file_path.as_str()),
+            "SQLite 文件路径",
+        );
+        let odbc_dsn = Self::database_input(
+            window,
+            cx,
+            existing
+                .as_ref()
+                .map_or("", |connection| connection.odbc_dsn.as_str()),
+            "ODBC 连接字符串（不含密码）",
+        );
+        let focus = name.read(cx).focus_handle(cx);
+        self.overlay = Overlay::DatabaseForm(DatabaseFormUi {
+            id: existing.map(|connection| connection.id),
+            engine,
+            name,
+            host,
+            port,
+            database,
+            username,
+            file,
+            odbc_dsn,
+            error: None,
+        });
+        self.overlay_window = Some(self.main_window);
+        self.pending_focus = false;
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn database_input(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        value: &str,
+        placeholder: &'static str,
+    ) -> Entity<TextInput> {
+        cx.new(|cx| {
+            let mut input = TextInput::new(window, cx).placeholder(placeholder);
+            input.set_text(value.to_string(), cx);
+            input
+        })
+    }
+    fn database_form_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Overlay::DatabaseForm(form) = &self.overlay else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let engine = form.engine;
+        let title = if form.id.is_some() {
+            "编辑数据库连接"
+        } else {
+            "新建数据库连接"
+        };
+        let this = cx.entity();
+        let engine_select = {
+            let this = this.clone();
+            Select::new(
+                "database-form-engine",
+                DatabaseEngine::ALL
+                    .into_iter()
+                    .map(|engine| Choice::new(engine.key(), engine.label()))
+                    .collect::<Vec<_>>(),
+            )
+            .label("数据库类型")
+            .selected(engine.key())
+            .size(ControlSize::Sm)
+            .on_change(move |key, _, cx| {
+                let engine = DatabaseEngine::ALL
+                    .into_iter()
+                    .find(|engine| engine.key() == key.as_ref())
+                    .unwrap_or_default();
+                let _ = this.update(cx, |this, cx| {
+                    if let Overlay::DatabaseForm(form) = &mut this.overlay {
+                        form.engine = engine;
+                        form.error = None;
+                    }
+                    cx.notify();
+                });
+            })
+        };
+        let file = Input::new(&form.file);
+        let odbc_dsn = Input::new(&form.odbc_dsn);
+        let host = Input::new(&form.host);
+        let port = Input::new(&form.port);
+        let database = Input::new(&form.database);
+        let username = Input::new(&form.username);
+        let pick_file = {
+            let this = this.clone();
+            Button::new("database-pick-file", "选择…")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Secondary)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.choose_database_file(cx));
+                })
+        };
+        let error = form.error.clone();
+        let cancel = {
+            let this = this.clone();
+            Button::new("database-form-cancel", "取消")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.dismiss_overlay(cx));
+                })
+        };
+        let save = {
+            let this = this.clone();
+            Button::new("database-form-save", "保存")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Primary)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.save_database_form(cx));
+                })
+        };
+        let mut fields = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_subtle)
+                            .child("名称"),
+                    )
+                    .child(Input::new(&form.name)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_subtle)
+                            .child("类型"),
+                    )
+                    .child(engine_select),
+            );
+        if engine == DatabaseEngine::Sqlite {
+            fields = fields.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_subtle)
+                            .child("SQLite 文件"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(file))
+                            .child(pick_file),
+                    ),
+            );
+        } else if engine == DatabaseEngine::Odbc {
+            fields = fields.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_subtle)
+                            .child("ODBC 连接字符串"),
+                    )
+                    .child(odbc_dsn)
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(colors.fg_subtle)
+                            .child("驱动需在系统中安装；密码留到连接时输入，不写入设置。"),
+                    ),
+            );
+        } else {
+            fields = fields
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(text_xs)
+                                .text_color(colors.fg_subtle)
+                                .child("服务器"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().child(host))
+                                .child(div().w(px(90.0)).child(port)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(text_xs)
+                                .text_color(colors.fg_subtle)
+                                .child("数据库"),
+                        )
+                        .child(database),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(text_xs)
+                                .text_color(colors.fg_subtle)
+                                .child("用户名"),
+                        )
+                        .child(username),
+                );
+        }
+        if let Some(error) = error {
+            fields = fields.child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.danger)
+                    .child(error),
+            );
+        }
+        let card = div()
+            .w(px(560.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_color(colors.fg)
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Lg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(fields)
+            .child(div().flex().justify_end().gap_2().child(cancel).child(save));
+        let dismiss = cx.entity();
+        let _ = window;
+        Backdrop::new("database-form-scrim")
+            .on_dismiss(move |_, cx| {
+                let _ = dismiss.update(cx, |this, cx| this.dismiss_overlay(cx));
+            })
+            .child(card)
+            .into_any_element()
+    }
+
+    fn database_secret_overlay(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Overlay::DatabaseSecret(secret) = &self.overlay else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let this = cx.entity();
+        let input = secret.input.clone();
+        let connection = secret.connection.clone();
+        let cancel = {
+            let this = this.clone();
+            Button::new("database-secret-cancel", "取消")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.dismiss_overlay(cx));
+                })
+        };
+        let connect = {
+            let this = this.clone();
+            let input = input.clone();
+            let connection = connection.clone();
+            Button::new("database-secret-connect", "连接")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Primary)
+                .on_click(move |_, window, cx| {
+                    let password = input.read(cx).text().to_string();
+                    let _ = this.update(cx, |this, cx| {
+                        this.database_secrets
+                            .insert(connection.id.clone(), password.clone());
+                        this.overlay = Overlay::None;
+                        this.overlay_window = None;
+                        this.open_database_tab(connection.clone(), Some(password), window, cx);
+                    });
+                })
+        };
+        let card = div()
+            .w(px(440.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_color(colors.fg)
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Lg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("连接数据库"),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_subtle)
+                    .child(format!("{} · {}", connection.name, connection.endpoint())),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_muted)
+                    .child("密码只用于本次运行，不写入设置文件；可留空。"),
+            )
+            .child(div().w_full().child(PasswordInput::new(&input)))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(cancel)
+                    .child(connect),
+            );
+        let dismiss = cx.entity();
+        let _ = window;
+        Backdrop::new("database-secret-scrim")
+            .on_dismiss(move |_, cx| {
+                let _ = dismiss.update(cx, |this, cx| this.dismiss_overlay(cx));
+            })
+            .child(card)
+            .into_any_element()
+    }
+
+    fn choose_database_file(&mut self, cx: &mut Context<Self>) {
+        self.pick_path(
+            cx,
+            true,
+            false,
+            "选择 SQLite 文件",
+            "文件选择器",
+            |this, path, cx| {
+                if let Overlay::DatabaseForm(form) = &mut this.overlay {
+                    form.file.update(cx, |input, cx| {
+                        input.set_text(path.to_string_lossy().to_string(), cx);
+                    });
+                }
+                cx.notify();
+            },
+        );
+    }
+
+    fn save_database_form(&mut self, cx: &mut Context<Self>) {
+        let Overlay::DatabaseForm(form) = &self.overlay else {
+            return;
+        };
+        let name = form.name.read(cx).text().trim().to_string();
+        let host = form.host.read(cx).text().trim().to_string();
+        let port_text = form.port.read(cx).text().trim().to_string();
+        let database = form.database.read(cx).text().trim().to_string();
+        let username = form.username.read(cx).text().trim().to_string();
+        let file_path = form.file.read(cx).text().trim().to_string();
+        let odbc_dsn = form.odbc_dsn.read(cx).text().trim().to_string();
+        let engine = form.engine;
+        let id = form.id.clone();
+        let error = if name.is_empty() {
+            Some("连接名称不能为空")
+        } else if engine == DatabaseEngine::Sqlite && file_path.is_empty() {
+            Some("请选择或填写 SQLite 文件")
+        } else if matches!(engine, DatabaseEngine::Postgres | DatabaseEngine::MySql)
+            && (host.is_empty() || database.is_empty())
+        {
+            Some("服务器和数据库名不能为空")
+        } else if engine == DatabaseEngine::Odbc && odbc_dsn.is_empty() {
+            Some("ODBC 连接字符串不能为空")
+        } else if engine == DatabaseEngine::Odbc
+            && (odbc_dsn.to_ascii_lowercase().contains("pwd=")
+                || odbc_dsn.to_ascii_lowercase().contains("password="))
+        {
+            Some("连接字符串不能包含密码，连接时会单独输入")
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            if let Overlay::DatabaseForm(form) = &mut self.overlay {
+                form.error = Some(error.into());
+            }
+            cx.notify();
+            return;
+        }
+        let port = port_text
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port > 0)
+            .unwrap_or_else(|| engine.default_port());
+        let connection = DatabaseConnection {
+            id: id.clone().unwrap_or_else(DatabaseConnection::new_id),
+            name,
+            engine,
+            host,
+            port,
+            database,
+            username,
+            file_path,
+            odbc_dsn,
+        };
+        if let Some(id) = id {
+            if let Some(existing) = self
+                .settings
+                .database_connections
+                .iter_mut()
+                .find(|connection| connection.id == id)
+            {
+                *existing = connection.clone();
+            }
+            self.close_database_tab_for_connection(&id, cx);
+            self.database_secrets.remove(&id);
+        } else {
+            self.settings.database_connections.push(connection.clone());
+        }
+        self.overlay = Overlay::None;
+        self.overlay_window = None;
+        self.pending_focus = true;
+        self.persist();
+        self.set_notice(format!("已保存数据库连接 {}", connection.name), false, cx);
+        cx.notify();
+    }
+    fn delete_database_connection(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.settings
+            .database_connections
+            .retain(|connection| connection.id != id);
+        self.close_database_tab_for_connection(id, cx);
+        self.database_secrets.remove(id);
+        self.persist();
+        self.set_notice("已删除数据库连接记录", false, cx);
+        cx.notify();
+    }
+
+    fn request_database_connection(
+        &mut self,
+        connection: DatabaseConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.database_tab_index(&connection.id) {
+            self.activate_database_tab(ix, cx);
+            return;
+        }
+        if connection.engine == DatabaseEngine::Sqlite {
+            self.open_database_tab(connection, None, window, cx);
+            return;
+        }
+        if let Some(secret) = self.database_secrets.get(&connection.id).cloned() {
+            self.open_database_tab(connection, Some(secret), window, cx);
+            return;
+        }
+        let input = Self::password_field(window, cx, String::new(), "数据库密码");
+        let focus = input.read(cx).focus_handle(cx);
+        self.overlay = Overlay::DatabaseSecret(DatabaseSecretUi { connection, input });
+        self.overlay_window = Some(window.window_handle());
+        self.pending_focus = false;
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn open_database_tab(
+        &mut self,
+        connection: DatabaseConnection,
+        secret: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ix) = self.database_tab_index(&connection.id) {
+            self.activate_database_tab(ix, cx);
+            return;
+        }
+        let id: SharedString = format!("database-tab-{}", connection.id).into();
+        let title: SharedString = connection.name.clone().into();
+        let view = cx.new(|cx| {
+            DatabaseView::new(connection.clone(), secret.unwrap_or_default(), window, cx)
+        });
+        if let Some(active) = self.active.take() {
+            self.last_code_active = Some(active);
+        }
+        self.active_database = Some(self.database_tabs.len());
+        self.database_tabs.push(DatabaseTab {
+            id,
+            connection_id: connection.id,
+            title,
+            view,
+        });
+        self.settings.sidebar = true;
+        self.persist();
+        cx.notify();
+    }
+
+    fn database_tab_index(&self, connection_id: &str) -> Option<usize> {
+        self.database_tabs
+            .iter()
+            .position(|tab| tab.connection_id == connection_id)
+    }
+
+    fn activate_database_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.database_tabs.len() {
+            return;
+        }
+        if self.active_database != Some(ix) {
+            if let Some(active) = self.active.take() {
+                self.last_code_active = Some(active);
+            }
+            self.active_database = Some(ix);
+        }
+        cx.notify();
+    }
+
+    fn close_database_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.database_tabs.len() {
+            return;
+        }
+        let tab = self.database_tabs.remove(ix);
+        tab.view.update(cx, |view, _| view.shutdown());
+        let was_active = self.active_database == Some(ix);
+        self.active_database = self.active_database.and_then(|active| {
+            if active == ix {
+                None
+            } else if active > ix {
+                Some(active - 1)
+            } else {
+                Some(active)
+            }
+        });
+        if was_active {
+            self.restore_code_active();
+        }
+        cx.notify();
+    }
+
+    fn close_database_tab_for_connection(&mut self, connection_id: &str, cx: &mut Context<Self>) {
+        if let Some(ix) = self.database_tab_index(connection_id) {
+            self.close_database_tab(ix, cx);
+        }
+    }
+
+    /// 关闭应用前结束所有数据库标签和后台连接。
+    fn close_all_database_tabs(&mut self, cx: &mut Context<Self>) {
+        while let Some(tab) = self.database_tabs.pop() {
+            tab.view.update(cx, |view, _| view.shutdown());
+        }
+        self.active_database = None;
+    }
+
+    fn restore_code_active(&mut self) {
+        let previous = self.last_code_active;
+        self.last_code_active = None;
+        if self.docs.is_empty() {
+            self.active = None;
+            if !self.database_tabs.is_empty() {
+                self.active_database = Some(0);
+            }
+        } else {
+            let ix = previous.filter(|ix| *ix < self.docs.len()).unwrap_or(0);
+            self.active = Some(ix);
+            self.last_code_active = Some(ix);
+        }
     }
 
     /// 侧边栏的 SSH / SFTP 连接管理器。
@@ -7581,11 +8636,25 @@ impl ElyCodeApp {
     }
 
     fn editor_area(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        if self.docs.is_empty() {
+        if self
+            .active_database
+            .is_some_and(|ix| ix >= self.database_tabs.len())
+        {
+            self.active_database = None;
+        }
+        if self.docs.is_empty() && self.database_tabs.is_empty() {
             return self.welcome(cx);
         }
+        if self.active_database.is_none() && self.active.is_none() {
+            if self.docs.is_empty() {
+                self.active_database = Some(0);
+            } else {
+                self.active = Some(0);
+                self.last_code_active = Some(0);
+            }
+        }
         let this = cx.entity();
-        let tabs: Vec<EditorTab> = self
+        let mut tabs: Vec<EditorTab> = self
             .docs
             .iter()
             .map(|doc| {
@@ -7601,43 +8670,77 @@ impl ElyCodeApp {
                     .preview(doc.preview)
             })
             .collect();
+        tabs.extend(
+            self.database_tabs.iter().map(|tab| {
+                EditorTab::new(tab.id.clone(), tab.title.clone()).icon(IconName::Database)
+            }),
+        );
         let selected = self
-            .active
-            .and_then(|ix| self.docs.get(ix))
-            .map(|doc| doc.id.clone())
+            .active_database
+            .and_then(|ix| self.database_tabs.get(ix))
+            .map(|tab| tab.id.clone())
+            .or_else(|| {
+                self.active
+                    .and_then(|ix| self.docs.get(ix))
+                    .map(|doc| doc.id.clone())
+            })
             .unwrap_or_default();
         let on_select = {
             let this = this.clone();
             move |id: &SharedString, window: &mut Window, cx: &mut App| {
                 let id = id.clone();
-                let _ = this.update(cx, |this, cx| this.select_doc(&id, window, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(ix) = this.database_tabs.iter().position(|tab| tab.id == id) {
+                        this.activate_database_tab(ix, cx);
+                    } else {
+                        this.select_doc(&id, window, cx);
+                    }
+                });
             }
         };
         let on_close = {
             let this = this.clone();
             move |id: &SharedString, window: &mut Window, cx: &mut App| {
                 let id = id.clone();
-                let _ = this.update(cx, |this, cx| this.close_doc_id(&id, window, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(ix) = this.database_tabs.iter().position(|tab| tab.id == id) {
+                        this.close_database_tab(ix, cx);
+                    } else {
+                        this.close_doc_id(&id, window, cx);
+                    }
+                });
             }
         };
         let on_pin = {
             let this = this.clone();
             move |id: &SharedString, _: &mut Window, cx: &mut App| {
                 let id = id.clone();
-                let _ = this.update(cx, |this, cx| this.unpin_doc(&id, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if !this.database_tabs.iter().any(|tab| tab.id == id) {
+                        this.unpin_doc(&id, cx);
+                    }
+                });
             }
         };
         let on_keep = {
             let this = this.clone();
             move |id: &SharedString, _: &mut Window, cx: &mut App| {
                 let id = id.clone();
-                let _ = this.update(cx, |this, cx| this.promote_doc(&id, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if !this.database_tabs.iter().any(|tab| tab.id == id) {
+                        this.promote_doc(&id, cx);
+                    }
+                });
             }
         };
         let on_reorder = {
             let this = this.clone();
             move |from: usize, to: usize, _: &mut Window, cx: &mut App| {
-                let _ = this.update(cx, |this, cx| this.reorder_doc(from, to, cx));
+                let _ = this.update(cx, |this, cx| {
+                    if from < this.docs.len() && to <= this.docs.len() {
+                        this.reorder_doc(from, to, cx);
+                    }
+                });
             }
         };
         let on_empty = {
@@ -7654,6 +8757,10 @@ impl ElyCodeApp {
             .on_keep(on_keep)
             .on_reorder(on_reorder)
             .on_empty(on_empty);
+        let database_content = self
+            .active_database
+            .and_then(|ix| self.database_tabs.get(ix))
+            .map(|tab| tab.view.clone().into_any_element());
         let editor = self
             .active
             .and_then(|ix| self.docs.get(ix))
@@ -7706,6 +8813,21 @@ impl ElyCodeApp {
             .size_full()
         });
         let find = self.find_overlay(cx);
+        let content = if let Some(database) = database_content {
+            database
+        } else {
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_hidden()
+                .children(editor)
+                .children(wheel)
+                .children(scrollbar)
+                .children(find)
+                .into_any_element()
+        };
         div()
             .flex()
             .flex_col()
@@ -7716,14 +8838,11 @@ impl ElyCodeApp {
             .child(
                 div()
                     .relative()
+                    .flex()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_hidden()
-                    .children(editor)
-                    .children(wheel)
-                    .children(scrollbar)
-                    .children(find),
+                    .child(content),
             )
             .into_any_element()
     }
@@ -7871,11 +8990,7 @@ impl ElyCodeApp {
     fn status_bar(&self, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let colors = &theme.colors;
-        let workspace = self
-            .workspace
-            .as_ref()
-            .map(|root| folder_name(root))
-            .unwrap_or_else(|| "未打开文件夹".to_string());
+        let workspace = self.workspace_label();
         let active = self.active.and_then(|ix| self.docs.get(ix));
         let language = active
             .map(|doc| doc.language.clone())
@@ -7976,6 +9091,166 @@ impl ElyCodeApp {
         bar.into_any_element()
     }
 
+    /// 统计关闭主窗口需要提醒的活动状态。
+    fn close_activity(&self, cx: &App) -> AppCloseInfo {
+        let settings = self.settings_window.map(|handle| handle.window_id());
+        let syntax = self.syntax_window.map(|handle| handle.window_id());
+        let main = self.main_window.window_id();
+        let remote_windows = cx
+            .windows()
+            .iter()
+            .filter(|handle| {
+                let id = handle.window_id();
+                id != main && Some(id) != settings && Some(id) != syntax
+            })
+            .count();
+        AppCloseInfo {
+            unsaved_text: self.docs.iter().filter(|doc| doc.dirty).count(),
+            remote_windows,
+            databases: self.database_tabs.len(),
+        }
+    }
+
+    /// Ctrl+Q、命令面板退出和主窗口关闭共用同一套活动状态检查。
+    fn request_app_quit(&mut self, cx: &mut Context<Self>) {
+        if self.force_close {
+            cx.quit();
+            return;
+        }
+        let activity = self.close_activity(cx);
+        if activity.total() == 0 {
+            self.force_close = true;
+            cx.quit();
+            return;
+        }
+        self.overlay = Overlay::AppClose(activity);
+        self.overlay_window = Some(self.main_window);
+        self.pending_focus = false;
+        let _ = self
+            .main_window
+            .update(cx, |_, window, _| window.activate_window());
+        cx.notify();
+    }
+
+    fn app_close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Overlay::AppClose(activity) = &self.overlay else {
+            return div().into_any_element();
+        };
+        let activity = *activity;
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let text_sm = theme.text_size(TextSize::Sm);
+        let this = cx.entity();
+        let cancel = {
+            let this = this.clone();
+            Button::new("app-close-cancel", "取消")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.dismiss_overlay(cx));
+                })
+        };
+        let confirm = {
+            let this = this.clone();
+            Button::new("app-close-confirm", "关闭应用")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Danger)
+                .on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.force_close = true;
+                        this.close_all_database_tabs(cx);
+                        this.database_secrets.clear();
+                        this.overlay = Overlay::None;
+                        this.overlay_window = None;
+                        window.remove_window();
+                        cx.notify();
+                    });
+                })
+        };
+        let mut items = Vec::new();
+        if activity.unsaved_text > 0 {
+            items.push(format!("{} 个未保存的文本文件", activity.unsaved_text));
+        }
+        if activity.remote_windows > 0 {
+            items.push(format!(
+                "{} 个已打开的远程连接窗口",
+                activity.remote_windows
+            ));
+        }
+        if activity.databases > 0 {
+            items.push(format!("{} 个已打开的数据库连接", activity.databases));
+        }
+        let card = div()
+            .w(px(520.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_color(colors.fg)
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Lg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("关闭 ElyCode？"),
+            )
+            .child(
+                div()
+                    .text_size(text_sm)
+                    .text_color(colors.fg_muted)
+                    .child("当前还有以下工作或连接："),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(items.into_iter().map(|item| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .text_size(text_sm)
+                            .text_color(colors.fg)
+                            .child(
+                                Icon::new(IconName::CircleAlert)
+                                    .size(IconSize::Sm)
+                                    .color(colors.warning),
+                            )
+                            .child(item)
+                    })),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_subtle)
+                    .child("确认会关闭所有子窗口和连接；未保存的修改不会写入磁盘。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(cancel)
+                    .child(confirm),
+            );
+        let dismiss = cx.entity();
+        let _ = window;
+        Backdrop::new("app-close-scrim")
+            .on_dismiss(move |_, cx| {
+                let _ = dismiss.update(cx, |this, cx| this.dismiss_overlay(cx));
+            })
+            .child(card)
+            .into_any_element()
+    }
+
     fn overlay_element(
         &mut self,
         window: &mut Window,
@@ -8008,6 +9283,9 @@ impl ElyCodeApp {
             OverlayKind::RemoteKeyForm => self.remote_key_form_overlay(window, cx),
             OverlayKind::RemoteKeyDelete => self.remote_key_delete_overlay(cx),
             OverlayKind::RemoteSecret => self.remote_secret_overlay(window, cx),
+            OverlayKind::DatabaseForm => self.database_form_overlay(window, cx),
+            OverlayKind::DatabaseSecret => self.database_secret_overlay(window, cx),
+            OverlayKind::AppClose => self.app_close_overlay(window, cx),
             OverlayKind::TreeMenu => self.tree_menu_overlay(window, cx),
             OverlayKind::DeletePath => self.delete_path_overlay(cx),
             OverlayKind::ExitProject => self.exit_project_overlay(cx),
@@ -10638,6 +11916,29 @@ impl Render for ElyCodeApp {
             self.overlay = Overlay::None;
             self.overlay_window = None;
         }
+        // 关闭主窗口前询问未保存文本、远程窗口和数据库连接。
+        let close_app = cx.entity();
+        guard_close(window, cx, move |window, cx| {
+            let activity = {
+                let app = close_app.read(cx);
+                if app.force_close {
+                    return true;
+                }
+                app.close_activity(cx)
+            };
+            if activity.total() == 0 {
+                return true;
+            }
+            close_app.update(cx, |this, cx| {
+                this.overlay = Overlay::AppClose(activity);
+                this.overlay_window = Some(this.main_window);
+                this.pending_focus = false;
+                cx.notify();
+            });
+            let focus = close_app.read(cx).focus.clone();
+            window.focus(&focus, cx);
+            false
+        });
         self.apply_glass_tokens(cx);
         self.apply_caret_visibility(cx);
         let colors = cx.theme().colors.clone();

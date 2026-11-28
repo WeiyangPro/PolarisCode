@@ -29,11 +29,13 @@ pub enum Panel {
     Explorer,
     /// SSH / SFTP 连接管理器。
     Remote,
+    /// SQL 数据库连接管理器。
+    Database,
 }
 
 impl Panel {
     /// 活动栏上方按顺序排列的板块。
-    pub const ALL: &'static [Panel] = &[Panel::Explorer, Panel::Remote];
+    pub const ALL: &'static [Panel] = &[Panel::Explorer, Panel::Remote, Panel::Database];
 
     /// 返回它的排列下标。
     pub fn index(self) -> usize {
@@ -48,6 +50,7 @@ impl Panel {
         match self {
             Self::Explorer => "explorer",
             Self::Remote => "remote",
+            Self::Database => "database",
         }
     }
 
@@ -56,6 +59,7 @@ impl Panel {
         match self {
             Self::Explorer => "资源管理器",
             Self::Remote => "远程连接",
+            Self::Database => "数据库管理",
         }
     }
 
@@ -64,6 +68,7 @@ impl Panel {
         match self {
             Self::Explorer => IconName::FileText,
             Self::Remote => IconName::Server,
+            Self::Database => IconName::Database,
         }
     }
 }

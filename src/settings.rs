@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    database::DatabaseConnection,
     remote::{RemoteConnection, RemoteKey},
     syntax_plugins::{SyntaxPluginSpec, official_specs},
     theme_presets::{CustomTheme, ELY_DARK, valid},
@@ -115,6 +116,9 @@ pub struct Settings {
     /// 自动重连的固定等待秒数。
     #[serde(default = "default_remote_reconnect_interval")]
     pub remote_reconnect_interval_secs: u64,
+    /// 数据库连接元数据；密码不写入设置。
+    #[serde(default)]
+    pub database_connections: Vec<DatabaseConnection>,
     /// 编辑器代码字号，单位为 px。
     pub editor_font_px: f32,
     /// 界面字号，单位为 px。
@@ -165,6 +169,7 @@ impl Default for Settings {
             remote_keepalive: true,
             remote_reconnect_attempts: 0,
             remote_reconnect_interval_secs: 5,
+            database_connections: Vec::new(),
             editor_font_px: 13.0,
             ui_font_px: 13.0,
             ui_font: None,
@@ -295,6 +300,16 @@ impl Settings {
         }
         let mut connection_ids = std::collections::HashSet::new();
         self.remote_reconnect_interval_secs = self.remote_reconnect_interval_secs.clamp(1, 300);
+        for connection in &mut self.database_connections {
+            connection.normalize();
+        }
+        let mut database_ids = std::collections::HashSet::new();
+        for connection in &mut self.database_connections {
+            if !database_ids.insert(connection.id.clone()) {
+                connection.id = DatabaseConnection::new_id();
+                database_ids.insert(connection.id.clone());
+            }
+        }
         for connection in &mut self.remote_connections {
             connection.normalize();
             if connection.id.is_empty() || !connection_ids.insert(connection.id.clone()) {
@@ -392,7 +407,10 @@ pub fn save(settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::{EXPLORER_MAX_PX, EditorSession, RecentProject, Settings, StartupMode};
-    use crate::remote::{RemoteAuth, RemoteConnection, RemoteKey};
+    use crate::{
+        database::{DatabaseConnection, DatabaseEngine},
+        remote::{RemoteAuth, RemoteConnection, RemoteKey},
+    };
 
     #[test]
     fn defaults_are_a_dark_ely_theme_with_glass_and_no_folder() {
@@ -420,6 +438,7 @@ mod tests {
         assert!(settings.last_project.is_none());
         assert!(settings.remote_connections.is_empty());
         assert!(settings.remote_keys.is_empty());
+        assert!(settings.database_connections.is_empty());
         assert!(settings.remote_keepalive);
         assert_eq!(settings.remote_reconnect_attempts, 0);
         assert_eq!(settings.remote_reconnect_interval_secs, 5);
@@ -522,6 +541,46 @@ mod tests {
         let back: Settings = serde_json::from_str(&text).expect("JSON reads");
         assert_eq!(back.remote_connections, settings.remote_connections);
         assert_eq!(back.remote_keys, settings.remote_keys);
+    }
+
+    #[test]
+    fn database_connections_round_trip_without_passwords() {
+        let mut settings = Settings {
+            database_connections: vec![
+                DatabaseConnection {
+                    id: "db-1".into(),
+                    name: " local ".into(),
+                    engine: DatabaseEngine::Sqlite,
+                    file_path: " C:/data/app.sqlite ".into(),
+                    ..DatabaseConnection::default()
+                },
+                DatabaseConnection {
+                    id: "db-1".into(),
+                    name: "server".into(),
+                    engine: DatabaseEngine::Postgres,
+                    host: " db.example.com ".into(),
+                    port: 0,
+                    database: " app ".into(),
+                    username: " user ".into(),
+                    ..DatabaseConnection::default()
+                },
+            ],
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(
+            settings.database_connections[0].file_path,
+            "C:/data/app.sqlite"
+        );
+        assert_eq!(settings.database_connections[1].port, 5432);
+        assert_ne!(
+            settings.database_connections[0].id,
+            settings.database_connections[1].id
+        );
+        let text = serde_json::to_string(&settings).expect("JSON writes");
+        assert!(!text.contains("password"));
+        let back: Settings = serde_json::from_str(&text).expect("JSON reads");
+        assert_eq!(back.database_connections, settings.database_connections);
     }
 
     #[test]

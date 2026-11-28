@@ -2,6 +2,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod database;
+mod database_view;
 mod files;
 mod git;
 mod lsp;
@@ -165,7 +167,19 @@ fn main() {
             }
         };
         let _ = window;
-        cx.on_window_closed(|cx, _| {
+        let main_window_id = window.window_id();
+        cx.on_window_closed(move |cx, closed| {
+            if closed == main_window_id {
+                // 主窗口关闭后结束设置、语法插件和远程工作等子窗口。
+                let others: Vec<_> = cx
+                    .windows()
+                    .into_iter()
+                    .filter(|handle| handle.window_id() != main_window_id)
+                    .collect();
+                for handle in others {
+                    let _ = handle.update(cx, |_, window, _| window.remove_window());
+                }
+            }
             if cx.windows().is_empty() {
                 log::info!("应用：没有剩余窗口，退出");
                 cx.quit();
