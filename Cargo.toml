@@ -17,6 +17,13 @@ gpui = { package = "gpui-pre", version = "=0.3.12", default-features = false }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["font-kit", "wayland", "x11"] }
 # 最近项目时间格式化；复用 Ely 已依赖的 jiff 0.2。
 jiff = "0.2"
+# SSH / SFTP 远程连接；纯 Rust 客户端，不链接 libssh2。
+russh = { version = "0.63.1", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh-sftp = "2.3"
+# SSH 密钥生成与 SFTP 后台任务。
+rand = "0.10"
+tokio = { version = "1", features = ["full"] }
+async-channel = "2"
 log = "0.4"
 regex = "1"
 serde = { version = "1", features = ["derive"] }

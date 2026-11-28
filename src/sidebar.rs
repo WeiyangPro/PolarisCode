@@ -27,11 +27,13 @@ use gpui::{
 pub enum Panel {
     /// 文件树与 Git 标签页。
     Explorer,
+    /// SSH / SFTP 连接管理器。
+    Remote,
 }
 
 impl Panel {
     /// 活动栏上方按顺序排列的板块。
-    pub const ALL: &'static [Panel] = &[Panel::Explorer];
+    pub const ALL: &'static [Panel] = &[Panel::Explorer, Panel::Remote];
 
     /// 返回它的排列下标。
     pub fn index(self) -> usize {
@@ -45,6 +47,7 @@ impl Panel {
     pub fn key(self) -> &'static str {
         match self {
             Self::Explorer => "explorer",
+            Self::Remote => "remote",
         }
     }
 
@@ -52,6 +55,7 @@ impl Panel {
     pub fn label(self) -> &'static str {
         match self {
             Self::Explorer => "资源管理器",
+            Self::Remote => "远程连接",
         }
     }
 
@@ -59,6 +63,7 @@ impl Panel {
     pub fn icon(self) -> IconName {
         match self {
             Self::Explorer => IconName::FileText,
+            Self::Remote => IconName::Server,
         }
     }
 }

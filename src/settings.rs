@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    remote::{RemoteConnection, RemoteKey},
     syntax_plugins::{SyntaxPluginSpec, official_specs},
     theme_presets::{CustomTheme, ELY_DARK, valid},
 };
@@ -99,6 +100,12 @@ pub struct Settings {
     pub last_project: Option<RecentProject>,
     /// 上次编辑的标签页和活动文件。
     pub session: EditorSession,
+    /// 已保存的 SSH 服务器连接。
+    #[serde(default)]
+    pub remote_connections: Vec<RemoteConnection>,
+    /// 已导入或生成的 SSH 私钥元数据；私钥正文保存在磁盘文件中。
+    #[serde(default)]
+    pub remote_keys: Vec<RemoteKey>,
     /// 编辑器代码字号，单位为 px。
     pub editor_font_px: f32,
     /// 界面字号，单位为 px。
@@ -144,6 +151,8 @@ impl Default for Settings {
             recent_projects: Vec::new(),
             last_project: None,
             session: EditorSession::default(),
+            remote_connections: Vec::new(),
+            remote_keys: Vec::new(),
             editor_font_px: 13.0,
             ui_font_px: 13.0,
             ui_font: None,
@@ -230,6 +239,33 @@ impl Settings {
         {
             self.session.active_file = None;
         }
+        let mut connection_ids = std::collections::HashSet::new();
+        for connection in &mut self.remote_connections {
+            connection.normalize();
+            if connection.id.is_empty() || !connection_ids.insert(connection.id.clone()) {
+                connection.id = RemoteConnection::new_id();
+                connection_ids.insert(connection.id.clone());
+            }
+        }
+        let mut key_ids = std::collections::HashSet::new();
+        self.remote_keys.retain_mut(|key| {
+            key.name = key.name.trim().to_string();
+            key.path = key.path.trim().to_string();
+            if key.path.is_empty() {
+                return false;
+            }
+            if key.name.is_empty() {
+                key.name = PathBuf::from(&key.path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "SSH 私钥".to_string());
+            }
+            if key.id.is_empty() || !key_ids.insert(key.id.clone()) {
+                key.id = RemoteKey::new_id();
+                key_ids.insert(key.id.clone());
+            }
+            true
+        });
         let mut user_ids = std::collections::HashSet::new();
         self.syntax_plugins
             .iter_mut()
@@ -301,6 +337,7 @@ pub fn save(settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::{EXPLORER_MAX_PX, EditorSession, RecentProject, Settings, StartupMode};
+    use crate::remote::{RemoteAuth, RemoteConnection, RemoteKey};
 
     #[test]
     fn defaults_are_a_dark_ely_theme_with_glass_and_no_folder() {
@@ -326,6 +363,8 @@ mod tests {
         assert!(settings.recent_files.is_empty());
         assert!(settings.recent_projects.is_empty());
         assert!(settings.last_project.is_none());
+        assert!(settings.remote_connections.is_empty());
+        assert!(settings.remote_keys.is_empty());
         assert_eq!(settings.session, EditorSession::default());
     }
 
@@ -374,6 +413,43 @@ mod tests {
         let back: Settings = serde_json::from_str(&text).expect("JSON reads");
         assert_eq!(back.editor_font_px, 16.0);
         assert_eq!(back.ui_font_px, 15.0);
+    }
+
+    #[test]
+    fn remote_connections_and_keys_round_trip() {
+        let mut settings = Settings {
+            remote_connections: vec![RemoteConnection {
+                id: "connection-1".to_string(),
+                name: "  production  ".to_string(),
+                host: "  example.com ".to_string(),
+                port: 0,
+                username: " root ".to_string(),
+                auth: RemoteAuth::Key {
+                    key_id: "key-1".to_string(),
+                },
+                remote_dir: String::new(),
+            }],
+            remote_keys: vec![RemoteKey {
+                id: "key-1".to_string(),
+                name: " deploy ".to_string(),
+                path: " C:/keys/deploy ".to_string(),
+                algorithm: "ssh-ed25519".to_string(),
+                fingerprint: "SHA256:test".to_string(),
+                encrypted: false,
+                created_at: 1,
+            }],
+            ..Settings::default()
+        };
+        settings.normalize();
+        assert_eq!(settings.remote_connections[0].port, 22);
+        assert_eq!(settings.remote_connections[0].name, "production");
+        assert_eq!(settings.remote_connections[0].remote_dir, ".");
+        assert_eq!(settings.remote_connections[0].host, "example.com");
+        assert_eq!(settings.remote_keys[0].path, "C:/keys/deploy");
+        let text = serde_json::to_string(&settings).expect("JSON writes");
+        let back: Settings = serde_json::from_str(&text).expect("JSON reads");
+        assert_eq!(back.remote_connections, settings.remote_connections);
+        assert_eq!(back.remote_keys, settings.remote_keys);
     }
 
     #[test]

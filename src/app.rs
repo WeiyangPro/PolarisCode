@@ -22,8 +22,8 @@ use ely_gpui_component::{
         HoverInfo, LineNumbers, Metrics, SearchPanel, SymbolKind, SymbolOutline, find_all,
     },
     forms::{
-        Choice, ColorPicker, ColorSwatch, FontPicker, Input, InputEvent, RadioCard, Select, Slider,
-        Switch, TextInput,
+        Choice, ColorPicker, ColorSwatch, FontPicker, Input, InputEvent, PasswordInput, RadioCard,
+        Select, Slider, Switch, TextInput,
     },
     layout::{Scrollbar, SimpleGrid, resize_handle},
     lists::GitStatus,
@@ -51,6 +51,8 @@ use gpui::{
 use jiff::{Timestamp, tz::TimeZone};
 use serde_json::Value;
 
+use crate::remote::{self, RemoteAuth, RemoteConnection, RemoteCredentials, RemoteKey};
+use crate::remote_window::RemoteWindow;
 use crate::sidebar::{Panel as SidebarPanel, SidebarRail, Utility as SidebarUtility};
 use crate::{
     files::{self, FileTree},
@@ -140,6 +142,8 @@ enum Overlay {
     Completion,
     Hover,
     Prompt(Prompt),
+    RemoteForm(RemoteFormUi),
+    RemoteSecret(RemoteSecretUi),
     CloseTab(usize),
     TreeMenu(TreeMenuUi),
     DeletePath(DeleteTarget),
@@ -242,6 +246,28 @@ const SETTINGS_SECTIONS: [(SettingsPage, &str, &str, IconName); 2] = [
     (SettingsPage::Editor, "editor", "编辑器设置", IconName::Code),
 ];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteManagerTab {
+    Connections,
+    Keys,
+}
+
+impl RemoteManagerTab {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Connections => "connections",
+            Self::Keys => "keys",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Connections => "连接",
+            Self::Keys => "密钥",
+        }
+    }
+}
+
 /// 无需借用提示框即可读取的浮层形式。
 #[derive(Clone, Copy)]
 enum OverlayKind {
@@ -253,6 +279,8 @@ enum OverlayKind {
     Completion,
     Hover,
     GoToLine,
+    RemoteForm,
+    RemoteSecret,
     NewFile,
     NewFolder,
     Rename,
@@ -296,6 +324,48 @@ impl SearchUi {
             _query_changed: query_changed,
         }
     }
+}
+
+/// 远程连接表单的认证方式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemoteAuthChoice {
+    Password,
+    Key,
+}
+
+impl RemoteAuthChoice {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Password => "password",
+            Self::Key => "key",
+        }
+    }
+}
+
+/// 连接远程服务器前临时输入密码或私钥口令。
+struct RemoteSecretUi {
+    connection: RemoteConnection,
+    key_path: Option<PathBuf>,
+    title: &'static str,
+    hint: &'static str,
+    test_only: bool,
+    input: Entity<TextInput>,
+}
+
+/// 新建/编辑远程连接的表单。
+struct RemoteFormUi {
+    editing_id: Option<String>,
+    name: Entity<TextInput>,
+    host: Entity<TextInput>,
+    port: Entity<TextInput>,
+    username: Entity<TextInput>,
+    remote_dir: Entity<TextInput>,
+    auth: RemoteAuthChoice,
+    key_id: Option<String>,
+    /// 仅用于“测试连接”的临时密码/口令，不写入设置。
+    test_secret: Entity<TextInput>,
+    testing: bool,
+    test_result: Option<(String, bool)>,
 }
 
 /// 设置页里的字体输入框。
@@ -517,6 +587,8 @@ pub struct ElyCodeApp {
     settings_page: SettingsPage,
     /// 活动栏上方当前选中的板块。
     sidebar_panel: SidebarPanel,
+    /// 远程连接管理器的“连接 / 密钥”标签页。
+    remote_tab: RemoteManagerTab,
     /// 拖拽资源管理器右边缘时的起点：鼠标 x 坐标与当时的宽度（px）。
     explorer_drag_start: Option<(f32, f32)>,
     /// 资源管理器当前是文件还是 Git。
@@ -634,6 +706,7 @@ impl ElyCodeApp {
             scroll_epoch: Arc::new(AtomicU64::new(0)),
             settings_page: SettingsPage::Appearance,
             sidebar_panel: SidebarPanel::Explorer,
+            remote_tab: RemoteManagerTab::Connections,
             explorer_drag_start: None,
             explorer_tab: ExplorerTab::Files,
             git: None,
@@ -718,6 +791,16 @@ impl ElyCodeApp {
         #[cfg(not(target_os = "macos"))]
         let bindings = vec![
             KeyBinding::new("ctrl-s", SaveFile, Some(CONTEXT)),
+            KeyBinding::new(
+                "cmd-s",
+                crate::remote_window::SaveRemoteFile,
+                Some("Remote"),
+            ),
+            KeyBinding::new(
+                "ctrl-s",
+                crate::remote_window::SaveRemoteFile,
+                Some("Remote"),
+            ),
             KeyBinding::new("ctrl-shift-s", SaveFileAs, Some(CONTEXT)),
             KeyBinding::new("ctrl-n", NewFile, Some(CONTEXT)),
             KeyBinding::new("ctrl-o", OpenFolder, Some(CONTEXT)),
@@ -4660,6 +4743,8 @@ impl ElyCodeApp {
                 PromptKind::NewFolder { .. } => OverlayKind::NewFolder,
                 PromptKind::Rename { .. } => OverlayKind::Rename,
             }),
+            Overlay::RemoteForm(_) => Some(OverlayKind::RemoteForm),
+            Overlay::RemoteSecret(_) => Some(OverlayKind::RemoteSecret),
             Overlay::TreeMenu(_) => Some(OverlayKind::TreeMenu),
             Overlay::DeletePath(_) => Some(OverlayKind::DeletePath),
             Overlay::ExitProject => Some(OverlayKind::ExitProject),
@@ -5015,7 +5100,10 @@ impl ElyCodeApp {
         let body = if collapsed {
             div().into_any_element()
         } else {
-            self.explorer(window, cx)
+            match self.sidebar_panel {
+                SidebarPanel::Explorer => self.explorer(window, cx),
+                SidebarPanel::Remote => self.remote_manager(window, cx),
+            }
         };
         let column = div()
             .id("explorer")
@@ -5169,6 +5257,1437 @@ impl ElyCodeApp {
                     ),
             )
             .into_any_element()
+    }
+
+    /// 侧边栏的 SSH / SFTP 连接管理器。
+    fn remote_manager(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let text_xs = cx.theme().text_size(TextSize::Xs);
+        let text_sm = cx.theme().text_size(TextSize::Sm);
+        let radius = cx.theme().radius(Radius::Md);
+        let this = cx.entity();
+        let tab_button = |tab: RemoteManagerTab, selected: bool| {
+            let this = this.clone();
+            div()
+                .id(SharedString::from(format!("remote-tab-{}", tab.key())))
+                .flex()
+                .flex_1()
+                .h(px(30.0))
+                .items_center()
+                .justify_center()
+                .rounded(radius)
+                .text_size(text_sm)
+                .text_color(if selected {
+                    colors.accent
+                } else {
+                    colors.fg_muted
+                })
+                .when(selected, |button| button.bg(colors.active))
+                .cursor_pointer()
+                .hover(move |style| style.bg(colors.hover))
+                .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.remote_tab = tab;
+                        cx.notify();
+                    });
+                })
+                .child(tab.label())
+                .into_any_element()
+        };
+        let tabs = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(tab_button(
+                RemoteManagerTab::Connections,
+                self.remote_tab == RemoteManagerTab::Connections,
+            ))
+            .child(tab_button(
+                RemoteManagerTab::Keys,
+                self.remote_tab == RemoteManagerTab::Keys,
+            ));
+
+        let add = match self.remote_tab {
+            RemoteManagerTab::Connections => {
+                let this = this.clone();
+                Some(
+                    Button::new("remote-new", "新建连接")
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Primary)
+                        .on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.open_remote_form(None, window, cx);
+                            });
+                        })
+                        .into_any_element(),
+                )
+            }
+            RemoteManagerTab::Keys => {
+                let generate = {
+                    let this = this.clone();
+                    Button::new("remote-key-generate", "生成密钥")
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Primary)
+                        .on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.generate_remote_key(false, window, cx);
+                            });
+                        })
+                };
+                let import = {
+                    let this = this.clone();
+                    Button::new("remote-key-import", "导入密钥")
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Secondary)
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.import_remote_key(cx));
+                        })
+                };
+                Some(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(generate)
+                        .child(import)
+                        .into_any_element(),
+                )
+            }
+        };
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .h(cx.theme().control_height(ControlSize::Lg))
+            .px_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .text_size(text_xs)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.fg_subtle)
+                    .child(Icon::new(IconName::Server).size(IconSize::Xs))
+                    .child("远程连接"),
+            )
+            .children(add);
+        let body = match self.remote_tab {
+            RemoteManagerTab::Connections => self.remote_connections_view(cx),
+            RemoteManagerTab::Keys => self.remote_keys_view(cx),
+        };
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .h_full()
+            .child(header)
+            .child(tabs)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn remote_connections_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let text_xs = cx.theme().text_size(TextSize::Xs);
+        let text_sm = cx.theme().text_size(TextSize::Sm);
+        let radius = cx.theme().radius(Radius::Md);
+        if self.settings.remote_connections.is_empty() {
+            let this = cx.entity();
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_3()
+                .px_4()
+                .child(
+                    Icon::new(IconName::Server)
+                        .size(IconSize::Lg)
+                        .color(colors.fg_subtle),
+                )
+                .child(
+                    div()
+                        .text_size(text_sm)
+                        .text_color(colors.fg_muted)
+                        .child("还没有服务器连接"),
+                )
+                .child(
+                    Button::new("remote-empty-new", "新建连接")
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Primary)
+                        .on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.open_remote_form(None, window, cx);
+                            });
+                        }),
+                )
+                .into_any_element();
+        }
+        let this = cx.entity();
+        let mut rows = Vec::new();
+        for connection in &self.settings.remote_connections {
+            let connection = connection.clone();
+            let connect = connection.clone();
+            let connect_this = this.clone();
+            let test = connection.clone();
+            let test_this = this.clone();
+            let edit = connection.clone();
+            let edit_this = this.clone();
+            let remove = connection.clone();
+            let remove_this = this.clone();
+            let auth_label = match &connection.auth {
+                RemoteAuth::Password => "密码",
+                RemoteAuth::Key { .. } => "私钥",
+            };
+            rows.push(
+                div()
+                    .id(SharedString::from(format!(
+                        "remote-connection-{}",
+                        connection.id
+                    )))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(radius)
+                    .px_2()
+                    .py_1p5()
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(colors.hover))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(move |_, window, cx| {
+                        let _ = connect_this.update(cx, |this, cx| {
+                            this.connect_remote(connect.clone(), window, cx);
+                        });
+                    })
+                    .child(
+                        div()
+                            .size(px(28.0))
+                            .rounded(cx.theme().radius(Radius::Sm))
+                            .bg(colors.active)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::new(IconName::Server)
+                                    .size(IconSize::Sm)
+                                    .color(colors.accent),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(text_sm)
+                                    .text_color(colors.fg)
+                                    .child(connection.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(text_xs)
+                                    .text_color(colors.fg_subtle)
+                                    .child(format!("{} · {auth_label}", connection.label())),
+                            ),
+                    )
+                    .child(
+                        IconButton::new(
+                            SharedString::from(format!("remote-test-{}", connection.id)),
+                            IconName::Activity,
+                        )
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Ghost)
+                        .tooltip("测试连接")
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = test_this.update(cx, |this, cx| {
+                                this.test_remote(test.clone(), window, cx);
+                            });
+                        }),
+                    )
+                    .child(
+                        IconButton::new(
+                            SharedString::from(format!("remote-edit-{}", connection.id)),
+                            IconName::Pencil,
+                        )
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Ghost)
+                        .tooltip("编辑连接")
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            let _ = edit_this.update(cx, |this, cx| {
+                                this.open_remote_form(Some(edit.clone()), window, cx);
+                            });
+                        }),
+                    )
+                    .child(
+                        IconButton::new(
+                            SharedString::from(format!("remote-delete-{}", connection.id)),
+                            IconName::Trash2,
+                        )
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Ghost)
+                        .tooltip("删除连接")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            let _ = remove_this.update(cx, |this, cx| {
+                                this.delete_remote_connection(&remove.id, cx);
+                            });
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        div()
+            .id("remote-connections")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_1()
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn remote_keys_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let text_xs = cx.theme().text_size(TextSize::Xs);
+        let text_sm = cx.theme().text_size(TextSize::Sm);
+        let radius = cx.theme().radius(Radius::Md);
+        if self.settings.remote_keys.is_empty() {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .px_4()
+                .child(
+                    Icon::new(IconName::Key)
+                        .size(IconSize::Lg)
+                        .color(colors.fg_subtle),
+                )
+                .child(
+                    div()
+                        .text_size(text_sm)
+                        .text_color(colors.fg_muted)
+                        .child("还没有 SSH 私钥"),
+                )
+                .into_any_element();
+        }
+        let this = cx.entity();
+        let mut rows = Vec::new();
+        for key in &self.settings.remote_keys {
+            let remove_id = key.id.clone();
+            let remove_this = this.clone();
+            let algorithm = if key.encrypted {
+                "需要口令"
+            } else {
+                &key.algorithm
+            };
+            let detail = if key.fingerprint.is_empty() {
+                algorithm.to_string()
+            } else {
+                format!("{algorithm} · {}", key.fingerprint)
+            };
+            rows.push(
+                div()
+                    .id(SharedString::from(format!("remote-key-{}", key.id)))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(radius)
+                    .px_2()
+                    .py_1p5()
+                    .child(
+                        Icon::new(IconName::Key)
+                            .size(IconSize::Sm)
+                            .color(colors.accent),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(text_sm)
+                                    .text_color(colors.fg)
+                                    .child(key.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(text_xs)
+                                    .text_color(colors.fg_subtle)
+                                    .child(detail),
+                            ),
+                    )
+                    .child(
+                        IconButton::new(
+                            SharedString::from(format!("remote-key-delete-{}", key.id)),
+                            IconName::Trash2,
+                        )
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Ghost)
+                        .tooltip("删除密钥记录")
+                        .on_click(move |_, _, cx| {
+                            let _ = remove_this.update(cx, |this, cx| {
+                                this.delete_remote_key(&remove_id, cx);
+                            });
+                        }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        div()
+            .id("remote-keys")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_1()
+            .children(rows)
+            .into_any_element()
+    }
+
+    fn open_remote_form(
+        &mut self,
+        editing: Option<RemoteConnection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (editing_id, name, host, port, username, remote_dir, auth, key_id) = match editing {
+            Some(connection) => {
+                let auth = match &connection.auth {
+                    RemoteAuth::Password => RemoteAuthChoice::Password,
+                    RemoteAuth::Key { .. } => RemoteAuthChoice::Key,
+                };
+                (
+                    Some(connection.id.clone()),
+                    connection.name,
+                    connection.host,
+                    connection.port.to_string(),
+                    connection.username,
+                    connection.remote_dir,
+                    auth,
+                    connection.auth.key_id().map(str::to_string),
+                )
+            }
+            None => (
+                None,
+                String::new(),
+                String::new(),
+                "22".to_string(),
+                String::new(),
+                ".".to_string(),
+                RemoteAuthChoice::Key,
+                self.settings.remote_keys.first().map(|key| key.id.clone()),
+            ),
+        };
+        let name = Self::text_field(window, cx, name, "例如：生产服务器");
+        let host = Self::text_field(window, cx, host, "主机名或 IP");
+        let port = Self::text_field(window, cx, port, "22");
+        let username = Self::text_field(window, cx, username, "登录用户名");
+        let remote_dir = Self::text_field(window, cx, remote_dir, "远端目录（默认 Home）");
+        let test_secret =
+            Self::password_field(window, cx, String::new(), "测试密码或私钥口令（仅本次）");
+        self.overlay = Overlay::RemoteForm(RemoteFormUi {
+            editing_id,
+            name,
+            host,
+            port,
+            username,
+            remote_dir,
+            auth,
+            key_id,
+            test_secret,
+            testing: false,
+            test_result: None,
+        });
+        self.overlay_window = Some(window.window_handle());
+        self.pending_focus = false;
+        cx.notify();
+    }
+
+    fn remote_form_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Overlay::RemoteForm(form) = &self.overlay else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let editing = form.editing_id.is_some();
+        let (name, host, port, username, remote_dir) = (
+            form.name.clone(),
+            form.host.clone(),
+            form.port.clone(),
+            form.username.clone(),
+            form.remote_dir.clone(),
+        );
+        let auth = form.auth;
+        let key_id = form.key_id.clone();
+        let test_secret = form.test_secret.clone();
+        let needs_test_secret = match (auth, key_id.as_ref()) {
+            (RemoteAuthChoice::Password, _) => true,
+            (RemoteAuthChoice::Key, Some(key_id)) => self
+                .settings
+                .remote_keys
+                .iter()
+                .find(|key| &key.id == key_id)
+                .is_some_and(|key| key.encrypted),
+            (RemoteAuthChoice::Key, None) => false,
+        };
+        let testing = form.testing;
+        let test_result = form.test_result.clone();
+        let key_choices: Vec<Choice> = self
+            .settings
+            .remote_keys
+            .iter()
+            .map(|key| Choice::new(key.id.clone(), key.name.clone()))
+            .collect();
+        let selected_key = key_id.clone().unwrap_or_default();
+        let first_key = self.settings.remote_keys.first().map(|key| key.id.clone());
+        let this = cx.entity();
+
+        let auth_select = {
+            let this = this.clone();
+            Select::new(
+                "remote-form-auth",
+                [Choice::new("key", "私钥"), Choice::new("password", "密码")],
+            )
+            .label("认证方式")
+            .selected(auth.key())
+            .size(ControlSize::Sm)
+            .on_change(move |key, _, cx| {
+                let auth = if key.as_ref() == "password" {
+                    RemoteAuthChoice::Password
+                } else {
+                    RemoteAuthChoice::Key
+                };
+                if auth == RemoteAuthChoice::Key && first_key.is_none() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.set_notice("请先在密钥页生成或导入一把私钥", true, cx);
+                    });
+                }
+                let _ = this.update(cx, |this, cx| {
+                    if let Overlay::RemoteForm(form) = &mut this.overlay {
+                        form.auth = auth;
+                        if auth == RemoteAuthChoice::Key && form.key_id.is_none() {
+                            form.key_id = first_key.clone();
+                        }
+                        form.test_result = None;
+                    }
+                    cx.notify();
+                });
+            })
+        };
+        let key_select = {
+            let this = this.clone();
+            Select::new("remote-form-key", key_choices.clone())
+                .label("私钥")
+                .selected(selected_key)
+                .placeholder("选择私钥")
+                .size(ControlSize::Sm)
+                .disabled(key_choices.is_empty())
+                .on_change(move |key, _, cx| {
+                    let key = key.to_string();
+                    let _ = this.update(cx, |this, cx| {
+                        if let Overlay::RemoteForm(form) = &mut this.overlay {
+                            form.auth = RemoteAuthChoice::Key;
+                            form.key_id = Some(key);
+                            form.test_result = None;
+                        }
+                        cx.notify();
+                    });
+                })
+        };
+        let generate_key = {
+            let this = this.clone();
+            Button::new("remote-form-generate-key", "新建密钥…")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.generate_remote_key(true, window, cx);
+                    });
+                })
+        };
+        let cancel = {
+            let this = this.clone();
+            Button::new("remote-form-cancel", "取消")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.dismiss_overlay(cx));
+                })
+        };
+        let test = {
+            let this = this.clone();
+            Button::new(
+                "remote-form-test",
+                if testing {
+                    "测试中…"
+                } else {
+                    "测试连接"
+                },
+            )
+            .size(ControlSize::Sm)
+            .variant(ButtonVariant::Secondary)
+            .disabled(testing)
+            .on_click(move |_, window, cx| {
+                let _ = this.update(cx, |this, cx| this.test_remote_form(window, cx));
+            })
+        };
+        let save = {
+            let this = this.clone();
+            Button::new(
+                "remote-form-save",
+                if editing {
+                    "保存修改"
+                } else {
+                    "创建连接"
+                },
+            )
+            .size(ControlSize::Sm)
+            .variant(ButtonVariant::Primary)
+            .on_click(move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| this.save_remote_form(cx));
+            })
+        };
+        let field = |label: &'static str, input: Entity<TextInput>| {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(text_xs)
+                        .text_color(colors.fg_muted)
+                        .child(label),
+                )
+                .child(div().w_full().child(Input::new(&input)))
+        };
+        let key_row = if auth == RemoteAuthChoice::Key {
+            div()
+                .flex()
+                .items_end()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(text_xs)
+                                .text_color(colors.fg_muted)
+                                .child("私钥"),
+                        )
+                        .child(key_select),
+                )
+                .child(generate_key)
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(text_xs)
+                        .text_color(colors.fg_muted)
+                        .child("密码不会保存"),
+                )
+                .child(
+                    div()
+                        .text_size(text_xs)
+                        .text_color(colors.fg_subtle)
+                        .child("连接时输入密码；远程终端由系统 ssh 再次询问。"),
+                )
+        };
+        let result = test_result.map(|(message, error)| {
+            div()
+                .rounded(theme.radius(Radius::Md))
+                .bg(if error {
+                    colors.danger_subtle
+                } else {
+                    colors.success_subtle
+                })
+                .px_3()
+                .py_2()
+                .text_size(text_xs)
+                .text_color(if error { colors.danger } else { colors.success })
+                .child(message)
+        });
+        let card = div()
+            .id("remote-form-card")
+            .w(px(580.0))
+            .max_h(px(700.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_color(colors.fg)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Lg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(if editing {
+                        "编辑远程连接"
+                    } else {
+                        "新建远程连接"
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_subtle)
+                    .child("密码和私钥口令只留在内存中，不写入设置文件。"),
+            )
+            .child(field("连接名称", name))
+            .child(field("服务器", host))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(div().flex_1().child(field("用户名", username)))
+                    .child(div().w(px(110.0)).child(field("端口", port))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_muted)
+                            .child("认证方式"),
+                    )
+                    .child(auth_select),
+            )
+            .child(key_row)
+            .children(needs_test_secret.then(|| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_muted)
+                            .child("测试用密码 / 口令（不保存）"),
+                    )
+                    .child(div().w_full().child(PasswordInput::new(&test_secret)))
+            }))
+            .child(field("远端初始目录（留空为 Home）", remote_dir))
+            .children(result)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .pt_1()
+                    .child(test)
+                    .child(div().flex().gap_1().child(cancel).child(save)),
+            );
+        let dismiss = cx.entity();
+        let _ = window;
+        Backdrop::new("remote-form-scrim")
+            .on_dismiss(move |_, cx| {
+                let _ = dismiss.update(cx, |this, cx| this.dismiss_overlay(cx));
+            })
+            .child(card)
+            .into_any_element()
+    }
+
+    fn remote_form_connection(
+        &self,
+        cx: &App,
+    ) -> Result<(Option<String>, RemoteConnection), String> {
+        let Overlay::RemoteForm(form) = &self.overlay else {
+            return Err("连接表单已关闭".to_string());
+        };
+        let name = form.name.read(cx).text().to_string();
+        let host = form.host.read(cx).text().to_string();
+        let port = form
+            .port
+            .read(cx)
+            .text()
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| "端口必须是 1–65535 之间的数字".to_string())?;
+        let username = form.username.read(cx).text().to_string();
+        let remote_dir = form.remote_dir.read(cx).text().to_string();
+        let auth = match form.auth {
+            RemoteAuthChoice::Password => RemoteAuth::Password,
+            RemoteAuthChoice::Key => {
+                let key_id = form
+                    .key_id
+                    .clone()
+                    .filter(|key_id| {
+                        self.settings
+                            .remote_keys
+                            .iter()
+                            .any(|key| &key.id == key_id)
+                    })
+                    .ok_or_else(|| "请选择一个私钥".to_string())?;
+                RemoteAuth::Key { key_id }
+            }
+        };
+        let mut connection = RemoteConnection {
+            id: form
+                .editing_id
+                .clone()
+                .unwrap_or_else(RemoteConnection::new_id),
+            name,
+            host,
+            port,
+            username,
+            auth,
+            remote_dir,
+        };
+        connection.normalize();
+        connection.validate()?;
+        Ok((form.editing_id.clone(), connection))
+    }
+
+    fn save_remote_form(&mut self, cx: &mut Context<Self>) {
+        let (editing_id, connection) = match self.remote_form_connection(cx) {
+            Ok(value) => value,
+            Err(error) => {
+                self.set_notice(error, true, cx);
+                return;
+            }
+        };
+        if let Some(id) = &editing_id {
+            if let Some(existing) = self
+                .settings
+                .remote_connections
+                .iter_mut()
+                .find(|item| &item.id == id)
+            {
+                *existing = connection;
+            } else {
+                self.settings.remote_connections.push(connection);
+            }
+        } else {
+            self.settings.remote_connections.push(connection);
+        }
+        self.overlay = Overlay::None;
+        self.overlay_window = None;
+        self.remote_tab = RemoteManagerTab::Connections;
+        self.persist();
+        self.set_notice("已保存远程连接", false, cx);
+        cx.notify();
+    }
+
+    fn test_remote_form(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let (_, connection) = match self.remote_form_connection(cx) {
+            Ok(value) => value,
+            Err(error) => {
+                if let Overlay::RemoteForm(form) = &mut self.overlay {
+                    form.testing = false;
+                    form.test_result = Some((error.clone(), true));
+                }
+                self.set_notice(error, true, cx);
+                return;
+            }
+        };
+        let mut secret = None;
+        let key_path = match &connection.auth {
+            RemoteAuth::Key { key_id } => {
+                let Some(key) = self
+                    .settings
+                    .remote_keys
+                    .iter()
+                    .find(|key| &key.id == key_id)
+                else {
+                    if let Overlay::RemoteForm(form) = &mut self.overlay {
+                        form.testing = false;
+                        form.test_result = Some(("找不到连接引用的私钥".to_string(), true));
+                    }
+                    cx.notify();
+                    return;
+                };
+                if key.encrypted {
+                    let value = match &self.overlay {
+                        Overlay::RemoteForm(form) => form.test_secret.read(cx).text().to_string(),
+                        _ => String::new(),
+                    };
+                    if value.is_empty() {
+                        if let Overlay::RemoteForm(form) = &mut self.overlay {
+                            form.testing = false;
+                            form.test_result = Some(("请输入测试用私钥口令".to_string(), true));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                    secret = Some(value);
+                }
+                Some(key.path())
+            }
+            RemoteAuth::Password => {
+                let value = match &self.overlay {
+                    Overlay::RemoteForm(form) => form.test_secret.read(cx).text().to_string(),
+                    _ => String::new(),
+                };
+                if value.is_empty() {
+                    if let Overlay::RemoteForm(form) = &mut self.overlay {
+                        form.testing = false;
+                        form.test_result = Some(("请输入测试用密码".to_string(), true));
+                    }
+                    cx.notify();
+                    return;
+                }
+                secret = Some(value);
+                None
+            }
+        };
+        if let Overlay::RemoteForm(form) = &mut self.overlay {
+            form.testing = true;
+            form.test_result = None;
+        }
+        cx.notify();
+        let receiver = match remote::probe_async(connection, key_path, RemoteCredentials { secret })
+        {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                if let Overlay::RemoteForm(form) = &mut self.overlay {
+                    form.testing = false;
+                    form.test_result = Some((error, true));
+                }
+                cx.notify();
+                return;
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let result = receiver.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                if let Overlay::RemoteForm(form) = &mut this.overlay {
+                    form.testing = false;
+                    form.test_result = Some(match result {
+                        Ok(Ok(path)) => (format!("连接成功，远端目录：{path}"), false),
+                        Ok(Err(error)) => (error, true),
+                        Err(_) => ("连接测试被取消".to_string(), true),
+                    });
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn text_field(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        value: String,
+        placeholder: &'static str,
+    ) -> Entity<TextInput> {
+        cx.new(|cx| {
+            let mut input = TextInput::new(window, cx).placeholder(placeholder);
+            input.set_text(value, cx);
+            input
+        })
+    }
+
+    /// 密码/口令输入框必须从创建时就启用遮罩，不能只靠外层 PasswordInput。
+    fn password_field(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        value: String,
+        placeholder: &'static str,
+    ) -> Entity<TextInput> {
+        cx.new(|cx| {
+            let mut input = TextInput::new(window, cx).masked().placeholder(placeholder);
+            input.set_text(value, cx);
+            input
+        })
+    }
+
+    fn generate_remote_key(
+        &mut self,
+        select_for_form: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let directory = self.start_directory();
+        let receiver = cx.prompt_for_new_path(&directory, Some("id_ed25519"));
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(path))) => {
+                let name = path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "SSH 私钥".to_string());
+                let result = RemoteKey::generate(&path, name);
+                let _ = this.update(cx, |this, cx| match result {
+                    Ok(key) => {
+                        if this
+                            .settings
+                            .remote_keys
+                            .iter()
+                            .any(|item| item.path == key.path)
+                        {
+                            this.set_notice("这个私钥已经导入", true, cx);
+                            return;
+                        }
+                        this.settings.remote_keys.push(key.clone());
+                        if select_for_form && let Overlay::RemoteForm(form) = &mut this.overlay {
+                            form.auth = RemoteAuthChoice::Key;
+                            form.key_id = Some(key.id.clone());
+                            form.test_result = None;
+                        }
+                        this.persist();
+                        this.set_notice(format!("已生成密钥 {}", key.name), false, cx);
+                        cx.notify();
+                    }
+                    Err(error) => this.set_notice(error, true, cx),
+                });
+            }
+            Ok(Err(error)) => {
+                let _ = this.update(cx, |this, cx| {
+                    this.set_notice(format!("无法打开保存对话框：{error}"), true, cx);
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    fn import_remote_key(&mut self, cx: &mut Context<Self>) {
+        self.pick_path(
+            cx,
+            true,
+            false,
+            "导入 SSH 私钥",
+            "文件选择器",
+            |this, path, cx| {
+                let name = path
+                    .file_stem()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "SSH 私钥".to_string());
+                match RemoteKey::import(&path, name) {
+                    Ok(key) => {
+                        if this
+                            .settings
+                            .remote_keys
+                            .iter()
+                            .any(|item| item.path == key.path)
+                        {
+                            this.set_notice("这个私钥已经导入", true, cx);
+                            return;
+                        }
+                        this.settings.remote_keys.push(key.clone());
+                        this.persist();
+                        this.set_notice(format!("已导入密钥 {}", key.name), false, cx);
+                        cx.notify();
+                    }
+                    Err(error) => this.set_notice(error, true, cx),
+                }
+            },
+        );
+    }
+
+    fn delete_remote_connection(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.settings
+            .remote_connections
+            .retain(|connection| connection.id != id);
+        self.persist();
+        self.set_notice("已删除连接记录", false, cx);
+        cx.notify();
+    }
+
+    fn delete_remote_key(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self
+            .settings
+            .remote_connections
+            .iter()
+            .any(|connection| connection.auth.key_id() == Some(id))
+        {
+            self.set_notice("这个密钥仍被连接引用，不能删除", true, cx);
+            return;
+        }
+        self.settings.remote_keys.retain(|key| key.id != id);
+        self.persist();
+        self.set_notice("已删除密钥记录", false, cx);
+        cx.notify();
+    }
+
+    fn connect_remote(
+        &mut self,
+        connection: RemoteConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &connection.auth {
+            RemoteAuth::Password => {
+                self.open_remote_secret(
+                    connection,
+                    None,
+                    "输入 SSH 密码",
+                    "密码只用于本次连接，不会保存。",
+                    false,
+                    window,
+                    cx,
+                );
+            }
+            RemoteAuth::Key { key_id } => {
+                let Some(key) = self
+                    .settings
+                    .remote_keys
+                    .iter()
+                    .find(|key| &key.id == key_id)
+                    .cloned()
+                else {
+                    self.set_notice("这个连接引用的私钥已经不在密钥库中", true, cx);
+                    return;
+                };
+                if key.encrypted {
+                    self.open_remote_secret(
+                        connection,
+                        Some(key.path()),
+                        "输入私钥口令",
+                        "私钥口令只用于本次连接，不会保存。",
+                        false,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.open_remote_window(
+                        connection,
+                        Some(key.path()),
+                        RemoteCredentials::default(),
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    /// 测试一条已保存的连接；密码或口令在浮层中临时输入。
+    fn test_remote(
+        &mut self,
+        connection: RemoteConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match &connection.auth {
+            RemoteAuth::Password => {
+                self.open_remote_secret(
+                    connection,
+                    None,
+                    "测试 SSH 密码",
+                    "只验证 SSH 登录，不会打开远程窗口；密码不会写入设置。",
+                    true,
+                    window,
+                    cx,
+                );
+            }
+            RemoteAuth::Key { key_id } => {
+                let Some(key) = self
+                    .settings
+                    .remote_keys
+                    .iter()
+                    .find(|key| &key.id == key_id)
+                    .cloned()
+                else {
+                    self.set_notice("这个连接引用的私钥已经不在密钥库中", true, cx);
+                    return;
+                };
+                if key.encrypted {
+                    self.open_remote_secret(
+                        connection,
+                        Some(key.path()),
+                        "测试私钥口令",
+                        "只验证 SSH 登录，不会打开远程窗口；口令不会写入设置。",
+                        true,
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.probe_remote_profile(
+                        connection,
+                        Some(key.path()),
+                        RemoteCredentials::default(),
+                        cx,
+                    );
+                }
+            }
+        }
+    }
+
+    /// 在后台验证 SSH 登录，结果通过状态提示返回。
+    fn probe_remote_profile(
+        &mut self,
+        connection: RemoteConnection,
+        key_path: Option<PathBuf>,
+        credentials: RemoteCredentials,
+        cx: &mut Context<Self>,
+    ) {
+        let label = connection.label();
+        self.set_notice(format!("正在测试 {label}…"), false, cx);
+        let receiver = match remote::probe_async(connection, key_path, credentials) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                self.set_notice(error, true, cx);
+                return;
+            }
+        };
+        cx.spawn(async move |this, cx| {
+            let result = receiver.recv().await;
+            let _ = this.update(cx, |this, cx| match result {
+                Ok(Ok(path)) => {
+                    this.set_notice(format!("连接成功：{label} · 远端目录 {path}"), false, cx)
+                }
+                Ok(Err(error)) => this.set_notice(format!("连接失败：{error}"), true, cx),
+                Err(_) => this.set_notice("连接测试未完成", true, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn open_remote_secret(
+        &mut self,
+        connection: RemoteConnection,
+        key_path: Option<PathBuf>,
+        title: &'static str,
+        hint: &'static str,
+        test_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = Self::password_field(
+            window,
+            cx,
+            String::new(),
+            if key_path.is_some() {
+                "私钥口令"
+            } else {
+                "SSH 密码"
+            },
+        );
+        self.overlay = Overlay::RemoteSecret(RemoteSecretUi {
+            connection,
+            key_path,
+            title,
+            hint,
+            test_only,
+            input,
+        });
+        self.overlay_window = Some(window.window_handle());
+        self.pending_focus = false;
+        let focus = match &self.overlay {
+            Overlay::RemoteSecret(ui) => ui.input.read(cx).focus_handle(cx),
+            _ => self.focus.clone(),
+        };
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn remote_secret_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Overlay::RemoteSecret(ui) = &self.overlay else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let title = ui.title;
+        let hint = ui.hint;
+        let connection = ui.connection.clone();
+        let key_path = ui.key_path.clone();
+        let test_only = ui.test_only;
+        let input = ui.input.clone();
+        let this = cx.entity();
+        let cancel = {
+            let this = this.clone();
+            Button::new("remote-secret-cancel", "取消")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.dismiss_overlay(cx));
+                })
+        };
+        let connect = {
+            let this = this.clone();
+            let input_for_connect = input.clone();
+            let connection_for_connect = connection.clone();
+            Button::new(
+                "remote-secret-connect",
+                if test_only { "测试" } else { "连接" },
+            )
+            .size(ControlSize::Sm)
+            .variant(ButtonVariant::Primary)
+            .on_click(move |_, _, cx| {
+                let secret = input_for_connect.read(cx).text().to_string();
+                let _ = this.update(cx, |this, cx| {
+                    if secret.is_empty() {
+                        this.set_notice("请输入密码或私钥口令", true, cx);
+                        return;
+                    }
+                    this.overlay = Overlay::None;
+                    this.overlay_window = None;
+                    let credentials = RemoteCredentials {
+                        secret: Some(secret),
+                    };
+                    if test_only {
+                        this.probe_remote_profile(
+                            connection_for_connect.clone(),
+                            key_path.clone(),
+                            credentials,
+                            cx,
+                        );
+                    } else {
+                        this.open_remote_window(
+                            connection_for_connect.clone(),
+                            key_path.clone(),
+                            credentials,
+                            cx,
+                        );
+                    }
+                });
+            })
+        };
+        let card = div()
+            .w(px(440.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_color(colors.fg)
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Lg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_subtle)
+                    .child(format!("{} · {}", connection.name, connection.label())),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_muted)
+                    .child(hint),
+            )
+            .child(div().w_full().child(PasswordInput::new(&input)))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1()
+                    .child(cancel)
+                    .child(connect),
+            );
+        let dismiss = cx.entity();
+        let _ = window;
+        Backdrop::new("remote-secret-scrim")
+            .on_dismiss(move |_, cx| {
+                let _ = dismiss.update(cx, |this, cx| this.dismiss_overlay(cx));
+            })
+            .child(card)
+            .into_any_element()
+    }
+
+    fn open_remote_window(
+        &mut self,
+        connection: RemoteConnection,
+        key_path: Option<PathBuf>,
+        credentials: RemoteCredentials,
+        cx: &mut Context<Self>,
+    ) {
+        let settings = self.settings.clone();
+        let background = self.background();
+        let app = cx.entity();
+        cx.defer(move |cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1180.0), px(780.0)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(900.0), px(600.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(connection.name.clone().into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(cx.theme().traffic_light_origin()),
+                }),
+                window_decorations: Some(WindowDecorations::Client),
+                window_background: background,
+                ..Default::default()
+            };
+            match cx.open_window(options, move |window, cx| {
+                window.set_app_id(APP_ID);
+                cx.new(|cx| {
+                    RemoteWindow::new(
+                        connection.clone(),
+                        key_path.clone(),
+                        credentials.clone(),
+                        settings.clone(),
+                        window,
+                        cx,
+                    )
+                })
+            }) {
+                Ok(_) => {
+                    log::info!("远程：已打开工作窗口");
+                }
+                Err(error) => {
+                    log::error!("远程：窗口未能打开：{error:#}");
+                    let _ = app.update(cx, |this, cx| {
+                        this.set_notice(format!("远程窗口未能打开：{error:#}"), true, cx);
+                    });
+                }
+            }
+        });
+        cx.notify();
     }
 
     fn explorer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -5953,6 +7472,8 @@ impl ElyCodeApp {
             | OverlayKind::NewFile
             | OverlayKind::NewFolder
             | OverlayKind::Rename => self.prompt_overlay(cx),
+            OverlayKind::RemoteForm => self.remote_form_overlay(window, cx),
+            OverlayKind::RemoteSecret => self.remote_secret_overlay(window, cx),
             OverlayKind::TreeMenu => self.tree_menu_overlay(window, cx),
             OverlayKind::DeletePath => self.delete_path_overlay(cx),
             OverlayKind::ExitProject => self.exit_project_overlay(cx),

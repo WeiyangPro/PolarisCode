@@ -5,6 +5,8 @@ mod app;
 mod files;
 mod git;
 mod lsp;
+mod remote;
+mod remote_window;
 mod search;
 mod settings;
 mod sidebar;
