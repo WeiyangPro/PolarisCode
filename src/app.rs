@@ -176,11 +176,11 @@ struct DeleteTarget {
 /// 设置窗口左侧的栏目。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum SettingsPage {
-    /// 主题、玻璃、背景。
-    #[default]
-    Appearance,
     /// 字体、光标、滚动、语言服务。
+    #[default]
     Editor,
+    /// 主题、玻璃、背景。
+    Appearance,
 }
 
 impl SettingsPage {
@@ -239,13 +239,13 @@ impl ExplorerTab {
 
 /// 设置窗口左侧的栏目；以后加模块只需在这里加一项和对应的页面。
 const SETTINGS_SECTIONS: [(SettingsPage, &str, &str, IconName); 2] = [
+    (SettingsPage::Editor, "editor", "编辑器设置", IconName::Code),
     (
         SettingsPage::Appearance,
         "appearance",
         "外观设置",
         IconName::Palette,
     ),
-    (SettingsPage::Editor, "editor", "编辑器设置", IconName::Code),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -717,7 +717,7 @@ impl ElyCodeApp {
             caret_glide: None,
             caret_glide_generation: 0,
             scroll_epoch: Arc::new(AtomicU64::new(0)),
-            settings_page: SettingsPage::Appearance,
+            settings_page: SettingsPage::Editor,
             sidebar_panel: SidebarPanel::Explorer,
             remote_tab: RemoteManagerTab::Connections,
             explorer_drag_start: None,
@@ -2722,6 +2722,15 @@ impl ElyCodeApp {
             git.update(cx, |git, cx| git.close_overlays(cx));
         }
         self.persist();
+        if !open {
+            // 收起动画结束后再渲染一次，卸载已经移到宽度 0 的面板内容。
+            let duration = motion::duration(motion::BASE, cx);
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(duration).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+        }
         cx.notify();
     }
 
@@ -4513,7 +4522,7 @@ impl ElyCodeApp {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_page(SettingsPage::Appearance, window, cx);
+        self.open_settings_page(SettingsPage::Editor, window, cx);
     }
 
     /// 打开设置，并切到指定栏目。
@@ -5119,18 +5128,22 @@ impl ElyCodeApp {
         let wide = px(self.settings.explorer_width_px);
         let narrow = px(0.0);
         let duration = motion::duration(motion::BASE, cx);
+        let collapsing = collapsed && generation != 0 && changed.elapsed() < duration;
+        // 收起时先让宽度动画把内容和背景一起裁掉，动画结束后再卸载面板，
+        // 避免面板先变透明、编辑器随后才移动的割裂感。
+        let content_visible = !collapsed || collapsing;
         let background = if self.translucent() {
             colors.glass
         } else {
             colors.bg
         };
-        let body = if collapsed {
-            div().into_any_element()
-        } else {
+        let body = if content_visible {
             match self.sidebar_panel {
                 SidebarPanel::Explorer => self.explorer(window, cx),
                 SidebarPanel::Remote => self.remote_manager(window, cx),
             }
+        } else {
+            div().into_any_element()
         };
         let column = div()
             .id("explorer")
@@ -5139,7 +5152,7 @@ impl ElyCodeApp {
             .flex_none()
             .h_full()
             .overflow_hidden()
-            .when(!collapsed, |column| column.bg(background))
+            .when(content_visible, |column| column.bg(background))
             .child(body);
         if generation == 0 || changed.elapsed() >= duration {
             return column
@@ -10948,8 +10961,8 @@ fn theme_ui_preview(palette: &Palette) -> AnyElement {
                         .gap_1()
                         .p_2()
                         .bg(palette.sunken)
-                        .child(nav_item("外观设置", true))
-                        .child(nav_item("编辑器设置", false))
+                        .child(nav_item("编辑器设置", true))
+                        .child(nav_item("外观设置", false))
                         .child(nav_item("扩展", false))
                         .child(div().flex_1())
                         .child(
