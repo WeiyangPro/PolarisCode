@@ -33,7 +33,7 @@ use ely_gpui_component::{
     settings::{SettingsRow, SettingsSection},
     shell::{
         ColumnShell, ResizeBorder, ShellColumn, StatusBar, StatusBarItem, WindowControls,
-        drag_region, guard_close,
+        drag_region,
     },
     theme::{
         ActiveTheme, ControlSize, Elevation, IconSize, Mode, Palette, Radius, TextSize, Theme,
@@ -667,8 +667,6 @@ pub struct ElyCodeApp {
     notice: Option<Notice>,
     notice_serial: u64,
     _appearance: Subscription,
-    /// 退出应用前清空编辑器标签并持久化会话。
-    _quit: Subscription,
 }
 
 impl ElyCodeApp {
@@ -708,10 +706,6 @@ impl ElyCodeApp {
         if let Some(font) = settings.mono_font.clone() {
             Theme::update(cx, |theme| theme.mono_family = font.into());
         }
-        let quit = cx.on_app_quit(|this, cx| {
-            this.clear_tabs_for_exit(cx);
-            async {}
-        });
         let mut app = Self {
             focus,
             settings,
@@ -772,7 +766,6 @@ impl ElyCodeApp {
             notice: None,
             notice_serial: 0,
             _appearance: appearance,
-            _quit: quit,
         };
         if let Some(root) = workspace {
             app.load_workspace(root, true, cx);
@@ -1693,19 +1686,6 @@ impl ElyCodeApp {
         self.overlay = Overlay::None;
         self.overlay_window = None;
         self.reset_project_services(cx);
-    }
-
-    /// 退出应用前清空编辑器标签，并确保下次启动不会恢复本次标签。
-    fn clear_tabs_for_exit(&mut self, cx: &mut Context<Self>) {
-        let session_empty = self.settings.session.open_files.is_empty()
-            && self.settings.session.active_file.is_none();
-        if self.docs.is_empty() && session_empty && self.pending_open_path.is_none() {
-            return;
-        }
-        self.close_all_documents(cx);
-        self.settings.session = EditorSession::default();
-        self.persist();
-        log::info!("应用：退出前已清空编辑器标签");
     }
 
     /// 关闭所有标签和目录，回到编辑器未打开任何项目的状态。
@@ -9179,9 +9159,7 @@ impl ElyCodeApp {
         let startup_section = SettingsSection::new("启动").row(
             SettingsRow::new("启动时")
                 .description(match self.settings.startup {
-                    StartupMode::LastWork => {
-                        "恢复上次打开的目录或文件；标签在退出时清空。".to_string()
-                    }
+                    StartupMode::LastWork => "恢复上次打开的目录、文件和标签。".to_string(),
                     StartupMode::Home => "显示首页，资源管理器默认折叠。".to_string(),
                 })
                 .control(div().w(px(240.0)).child(startup)),
@@ -10660,12 +10638,6 @@ impl Render for ElyCodeApp {
             self.overlay = Overlay::None;
             self.overlay_window = None;
         }
-        // 关闭主窗口时先清空标签并把空会话写盘，避免下次启动恢复旧标签。
-        let close = cx.entity();
-        guard_close(window, cx, move |_, cx| {
-            let _ = close.update(cx, |this, cx| this.clear_tabs_for_exit(cx));
-            true
-        });
         self.apply_glass_tokens(cx);
         self.apply_caret_visibility(cx);
         let colors = cx.theme().colors.clone();
