@@ -260,7 +260,7 @@ cargo clippy --all-targets
 安全与认证：
 
 - 密码和私钥口令**不写入设置文件**，也不写入日志；它们只在 GPUI 内存中的一次连接/测试期间存在。ElyCode 目前没有接系统钥匙串。私钥正文只写入应用密钥库文件，不写进 `settings.json`。
-- 新建密钥表单只接受 OpenSSH 私钥；加密 OpenSSH 私钥通过 `PrivateKey::is_encrypted()`/`KeyIsEncrypted` 判断；连接时若已有口令，会先按口令解析，避免旧式加密 PEM 被误判，未提供口令且确实加密时才要求输入。PKCS#8/PKCS#1 私钥不会落盘。
+- 新建密钥表单只接受 OpenSSH 私钥；每次连接前会读取磁盘上的私钥文件判断是否加密，并校验它与密钥记录中的 SHA256 指纹是否一致，避免旧元数据或文件被替换导致用错密钥：本机管理的密钥指纹不一致会阻止连接；外部旧记录会更新指纹并显示警告。加密 OpenSSH 私钥通过 `PrivateKey::is_encrypted()`/`KeyIsEncrypted` 判断；带口令时会先按口令解析，确实需要口令才弹框。PKCS#8/PKCS#1 私钥不会落盘。
 - 主机密钥使用 `~/.ssh/known_hosts`（Windows 优先 `HOME`，其次 `USERPROFILE`）：未知主机按 accept-new 记录，已记录但发生变化的主机密钥会被拒绝。
 - SFTP 通道使用 russh/russh-sftp，远程终端使用系统 `ssh`，两者是独立的 SSH 连接。因此密码或加密私钥口令可能被输入两次：一次给 SFTP，一次由终端里的 `ssh` 再询问。终端也不会自动进入连接的“远端初始目录”，它会落在服务器的登录 Home。
 - 性能监视器的采集命令是固定脚本，不拼接用户输入；进程名会去除控制字符并截断。监控错误只显示中文提示，不会把远端 stderr 原样展示或写入日志。

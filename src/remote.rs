@@ -254,6 +254,72 @@ impl RemoteKey {
     }
 }
 
+/// 连接前读取密钥文件得到的实际属性，不包含私钥正文。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyInspection {
+    pub encrypted: bool,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub cipher: Option<String>,
+    pub kdf_rounds: Option<u32>,
+}
+
+impl RemoteKey {
+    /// 读取磁盘上的密钥并判断它实际是否需要口令。
+    ///
+    /// 旧版设置的 `encrypted` 元数据可能不可靠；连接前必须以此结果为准。
+    pub fn inspect_file(path: &Path) -> Result<KeyInspection, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("无法读取私钥 {}：{error}", path.display()))?;
+        if text.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
+            && let Ok(normalized) = normalize_private_key_text(&text)
+            && let Ok(key) = PrivateKey::from_openssh(normalized.as_bytes())
+        {
+            return Ok(inspection_from_key(&key));
+        }
+        match russh::keys::decode_secret_key(&text, None) {
+            Ok(key) => Ok(inspection_from_key(&key)),
+            Err(russh::keys::Error::KeyIsEncrypted) => Ok(KeyInspection {
+                encrypted: true,
+                algorithm: String::new(),
+                fingerprint: String::new(),
+                cipher: None,
+                kdf_rounds: None,
+            }),
+            Err(error) => {
+                if key_text_is_encrypted(&text) {
+                    Ok(KeyInspection {
+                        encrypted: true,
+                        algorithm: String::new(),
+                        fingerprint: String::new(),
+                        cipher: None,
+                        kdf_rounds: None,
+                    })
+                } else {
+                    Err(format!(
+                        "私钥无法解析：{}",
+                        map_key_load_error(error).message()
+                    ))
+                }
+            }
+        }
+    }
+}
+
+fn inspection_from_key(key: &PrivateKey) -> KeyInspection {
+    let encrypted = key.is_encrypted();
+    KeyInspection {
+        encrypted,
+        algorithm: key.algorithm().as_str().to_string(),
+        fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+        cipher: encrypted.then(|| key.cipher().to_string()),
+        kdf_rounds: match key.kdf() {
+            russh::keys::ssh_key::Kdf::Bcrypt { rounds, .. } => Some(*rounds),
+            _ => None,
+        },
+    }
+}
+
 /// 把用户粘贴内容整理成严格的 OpenSSH PEM，并按格式给出中文错误。
 fn normalize_private_key_text(text: &str) -> Result<String, String> {
     let begin = "-----BEGIN OPENSSH PRIVATE KEY-----";
@@ -911,7 +977,10 @@ async fn connect(
                 .map_err(|_| "私钥认证超时".to_string())?
                 .map_err(|error| format!("私钥认证失败：{error}"))?;
                 if !result.success() {
-                    return Err("SSH 私钥认证被拒绝".to_string());
+                    return Err(
+                        "SSH 私钥认证被拒绝：请确认服务器 authorized_keys 已授权这把密钥，并检查连接是否选中了正确密钥。"
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -1480,6 +1549,9 @@ mod tests {
         let metadata = serde_json::to_string(&stored).expect("key metadata");
         assert!(!metadata.contains("BEGIN OPENSSH"));
         assert!(!metadata.contains("PRIVATE KEY"));
+        let inspected = RemoteKey::inspect_file(&stored.path()).expect("inspect plain");
+        assert!(!inspected.encrypted);
+        assert_eq!(inspected.fingerprint, stored.fingerprint);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1527,6 +1599,10 @@ mod tests {
             russh::keys::decode_secret_key(&file_text, None),
             Err(russh::keys::Error::KeyIsEncrypted)
         ));
+        let inspected = RemoteKey::inspect_file(&stored.path()).expect("inspect encrypted");
+        assert!(inspected.encrypted);
+        assert_eq!(inspected.fingerprint, stored.fingerprint);
+        assert_eq!(inspected.cipher, stored.cipher);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

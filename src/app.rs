@@ -5929,16 +5929,8 @@ impl ElyCodeApp {
         let auth = form.auth;
         let key_id = form.key_id.clone();
         let test_secret = form.test_secret.clone();
-        let needs_test_secret = match (auth, key_id.as_ref()) {
-            (RemoteAuthChoice::Password, _) => true,
-            (RemoteAuthChoice::Key, Some(key_id)) => self
-                .settings
-                .remote_keys
-                .iter()
-                .find(|key| &key.id == key_id)
-                .is_some_and(|key| key.encrypted),
-            (RemoteAuthChoice::Key, None) => false,
-        };
+        // 始终允许临时口令：连接时以磁盘私钥为准，旧元数据可能没有标记加密。
+        let needs_test_secret = true;
         let testing = form.testing;
         let test_result = form.test_result.clone();
         let key_choices: Vec<Choice> = self
@@ -6186,7 +6178,7 @@ impl ElyCodeApp {
                         div()
                             .text_size(text_xs)
                             .text_color(colors.fg_muted)
-                            .child("测试用密码 / 口令（不保存）"),
+                            .child("测试用密码 / 口令（不保存；未加密私钥可留空）"),
                     )
                     .child(div().w_full().child(PasswordInput::new(&test_secret)))
             }))
@@ -6313,6 +6305,7 @@ impl ElyCodeApp {
                     .remote_keys
                     .iter()
                     .find(|key| &key.id == key_id)
+                    .cloned()
                 else {
                     if let Overlay::RemoteForm(form) = &mut self.overlay {
                         form.testing = false;
@@ -6321,7 +6314,18 @@ impl ElyCodeApp {
                     cx.notify();
                     return;
                 };
-                if key.encrypted {
+                let encrypted = match self.inspect_remote_key_for_connect(&key, cx) {
+                    Ok(encrypted) => encrypted,
+                    Err(error) => {
+                        if let Overlay::RemoteForm(form) = &mut self.overlay {
+                            form.testing = false;
+                            form.test_result = Some((error, true));
+                        }
+                        cx.notify();
+                        return;
+                    }
+                };
+                if encrypted {
                     let value = match &self.overlay {
                         Overlay::RemoteForm(form) => form.test_secret.read(cx).text().to_string(),
                         _ => String::new(),
@@ -6732,6 +6736,65 @@ impl ElyCodeApp {
             .into_any_element()
     }
 
+    /// 连接前以磁盘内容为准检查密钥；同时修正旧设置里过期的加密/算法元数据。
+    fn inspect_remote_key_for_connect(
+        &mut self,
+        key: &RemoteKey,
+        cx: &mut Context<Self>,
+    ) -> Result<bool, String> {
+        let inspection = RemoteKey::inspect_file(&key.path())?;
+        let fingerprint_mismatch = !key.fingerprint.is_empty()
+            && !inspection.fingerprint.is_empty()
+            && key.fingerprint != inspection.fingerprint;
+        if fingerprint_mismatch && key.managed {
+            return Err(format!(
+                "私钥文件与密钥记录不一致（记录 {}，文件 {}）。本机密钥库文件可能已被替换；请恢复原文件，或在密钥页新建密钥并粘贴当前私钥。",
+                key.fingerprint, inspection.fingerprint
+            ));
+        }
+        if fingerprint_mismatch {
+            self.set_notice(
+                "密钥文件与旧记录不一致，已更新为当前文件的指纹；请确认文件来源。",
+                true,
+                cx,
+            );
+        }
+        let mut changed = false;
+        if let Some(item) = self
+            .settings
+            .remote_keys
+            .iter_mut()
+            .find(|item| item.id == key.id)
+        {
+            if item.encrypted != inspection.encrypted {
+                item.encrypted = inspection.encrypted;
+                changed = true;
+            }
+            if !inspection.algorithm.is_empty() && item.algorithm != inspection.algorithm {
+                item.algorithm = inspection.algorithm.clone();
+                changed = true;
+            }
+            if (item.fingerprint.is_empty() || fingerprint_mismatch)
+                && !inspection.fingerprint.is_empty()
+            {
+                item.fingerprint = inspection.fingerprint.clone();
+                changed = true;
+            }
+            if item.cipher != inspection.cipher {
+                item.cipher = inspection.cipher.clone();
+                changed = true;
+            }
+            if item.kdf_rounds != inspection.kdf_rounds {
+                item.kdf_rounds = inspection.kdf_rounds;
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist();
+        }
+        Ok(inspection.encrypted)
+    }
+
     fn connect_remote(
         &mut self,
         connection: RemoteConnection,
@@ -6761,8 +6824,8 @@ impl ElyCodeApp {
                     self.set_notice("这个连接引用的私钥已经不在密钥库中", true, cx);
                     return;
                 };
-                if key.encrypted {
-                    self.open_remote_secret(
+                match self.inspect_remote_key_for_connect(&key, cx) {
+                    Ok(true) => self.open_remote_secret(
                         connection,
                         Some(key.path()),
                         "输入私钥口令",
@@ -6770,14 +6833,14 @@ impl ElyCodeApp {
                         false,
                         window,
                         cx,
-                    );
-                } else {
-                    self.open_remote_window(
+                    ),
+                    Ok(false) => self.open_remote_window(
                         connection,
                         Some(key.path()),
                         RemoteCredentials::default(),
                         cx,
-                    );
+                    ),
+                    Err(error) => self.set_notice(error, true, cx),
                 }
             }
         }
@@ -6813,8 +6876,8 @@ impl ElyCodeApp {
                     self.set_notice("这个连接引用的私钥已经不在密钥库中", true, cx);
                     return;
                 };
-                if key.encrypted {
-                    self.open_remote_secret(
+                match self.inspect_remote_key_for_connect(&key, cx) {
+                    Ok(true) => self.open_remote_secret(
                         connection,
                         Some(key.path()),
                         "测试私钥口令",
@@ -6822,14 +6885,14 @@ impl ElyCodeApp {
                         true,
                         window,
                         cx,
-                    );
-                } else {
-                    self.probe_remote_profile(
+                    ),
+                    Ok(false) => self.probe_remote_profile(
                         connection,
                         Some(key.path()),
                         RemoteCredentials::default(),
                         cx,
-                    );
+                    ),
+                    Err(error) => self.set_notice(error, true, cx),
                 }
             }
         }
