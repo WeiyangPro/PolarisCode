@@ -356,8 +356,7 @@ struct RemoteSecretUi {
     input: Entity<TextInput>,
 }
 
-/// 新建/编辑远程连接的表单。
-/// 用户粘贴 OpenSSH 私钥并命名的新建密钥表单。
+/// 用户粘贴 SSH 私钥并命名的新建密钥表单。
 struct RemoteKeyFormUi {
     name: Entity<TextInput>,
     secret: Entity<TextInput>,
@@ -366,6 +365,7 @@ struct RemoteKeyFormUi {
     return_to: Option<Box<RemoteFormUi>>,
 }
 
+/// 新建/编辑远程连接的表单。
 struct RemoteFormUi {
     editing_id: Option<String>,
     name: Entity<TextInput>,
@@ -5615,7 +5615,7 @@ impl ElyCodeApp {
                     div()
                         .text_size(text_xs)
                         .text_color(colors.fg_subtle)
-                        .child("粘贴 OpenSSH 私钥后保存到本机密钥库。"),
+                        .child("粘贴 OpenSSH、PEM/PKCS#8 或 PuTTY PPK 私钥后保存到本机密钥库。"),
                 )
                 .child(
                     Button::new("remote-key-empty-new", "新建密钥")
@@ -5635,7 +5635,11 @@ impl ElyCodeApp {
             let remove_id = key.id.clone();
             let remove_this = this.clone();
             let algorithm = if key.algorithm.is_empty() {
-                "未知算法"
+                if key.encrypted {
+                    "待解锁私钥"
+                } else {
+                    "未知算法"
+                }
             } else {
                 &key.algorithm
             };
@@ -5825,81 +5829,79 @@ impl ElyCodeApp {
                 .text_color(colors.danger)
                 .child(message)
         });
-        let card = div()
-            .id("remote-key-form-card")
-            .w(px(620.0))
-            .max_h(px(500.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_5()
-            .rounded(radius)
-            .bg(colors.overlay)
-            .border_1()
-            .border_color(colors.border)
-            .shadow(shadow)
-            .text_color(colors.fg)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .text_size(theme.text_size(TextSize::Lg))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("新建 SSH 密钥"),
-            )
-            .child(
-                div()
-                    .text_size(text_xs)
-                    .text_color(colors.fg_subtle)
-                    .child("私钥只保存在本机密钥库，不会写入设置文件；连接时才会读取。"),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(text_xs)
-                            .text_color(colors.fg_muted)
-                            .child("密钥名称"),
-                    )
-                    .child(div().w_full().child(Input::new(&name))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_size(text_xs)
-                            .text_color(colors.fg_muted)
-                            .child("私钥内容"),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .font_family(theme.mono_family.clone())
-                            .child(Input::new(&secret)),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(text_xs)
-                    .text_color(colors.fg_subtle)
-                    .child("仅接受 -----BEGIN OPENSSH PRIVATE KEY----- 格式；可带口令。"),
-            )
-            .children(error_box)
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_1()
-                    .pt_1()
-                    .child(cancel)
-                    .child(save),
-            );
+        let card =
+            div()
+                .id("remote-key-form-card")
+                .w(px(620.0))
+                .max_h(px(500.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_5()
+                .rounded(radius)
+                .bg(colors.overlay)
+                .border_1()
+                .border_color(colors.border)
+                .shadow(shadow)
+                .text_color(colors.fg)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .text_size(theme.text_size(TextSize::Lg))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("新建 SSH 密钥"),
+                )
+                .child(
+                    div()
+                        .text_size(text_xs)
+                        .text_color(colors.fg_subtle)
+                        .child("私钥只保存在本机密钥库，不会写入设置文件；连接时才会读取。"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(text_xs)
+                                .text_color(colors.fg_muted)
+                                .child("密钥名称"),
+                        )
+                        .child(div().w_full().child(Input::new(&name))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(text_xs)
+                                .text_color(colors.fg_muted)
+                                .child("私钥内容"),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .font_family(theme.mono_family.clone())
+                                .child(Input::new(&secret)),
+                        ),
+                )
+                .child(div().text_size(text_xs).text_color(colors.fg_subtle).child(
+                    "支持 OpenSSH、PKCS#1/PKCS#8 和 PuTTY PPK；带口令的私钥会在连接时询问。",
+                ))
+                .children(error_box)
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_1()
+                        .pt_1()
+                        .child(cancel)
+                        .child(save),
+                );
         let dismiss = cx.entity();
         Backdrop::new("remote-key-form-scrim")
             .on_dismiss(move |_, cx| {
@@ -6445,7 +6447,7 @@ impl ElyCodeApp {
             window,
             cx,
             String::new(),
-            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "粘贴 OpenSSH / PEM / PKCS#8 / PuTTY PPK 私钥",
         );
         self.overlay = Overlay::RemoteKeyForm(RemoteKeyFormUi {
             name: name.clone(),

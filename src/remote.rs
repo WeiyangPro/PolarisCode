@@ -15,10 +15,7 @@ use std::{
 use async_channel::{Receiver, Sender};
 use russh::{
     client::{self, Handle},
-    keys::{
-        HashAlg, PrivateKey, PrivateKeyWithHashAlg,
-        ssh_key::{Algorithm, LineEnding},
-    },
+    keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, ssh_key::Algorithm},
 };
 use russh_sftp::client::{Config as SftpConfig, SftpSession};
 use serde::{Deserialize, Serialize};
@@ -200,40 +197,17 @@ impl RemoteKey {
         })
     }
 
-    /// 解析用户粘贴的 OpenSSH 私钥，规范化后写入应用密钥库。
+    /// 解析用户粘贴的 SSH 私钥（OpenSSH、PKCS#1/PKCS#8 或 PuTTY PPK），
+    /// 规范化后写入应用密钥库。
     ///
     /// `directory` 由调用方提供，生产环境使用 [`crate::settings::ensure_keys_dir`]，
     /// 测试可传入临时目录。文件名只使用内部 id，绝不使用用户输入。
     pub fn store_from_text(directory: &Path, name: &str, text: &str) -> Result<Self, String> {
         let name = Self::validate_name(name)?;
-        let normalized = normalize_private_key_text(text)?;
-        let key = PrivateKey::from_openssh(normalized.as_bytes()).map_err(key_parse_message)?;
-
-        match key.algorithm() {
-            Algorithm::Dsa => return Err("暂不支持 DSA 私钥".to_string()),
-            Algorithm::SkEcdsaSha2NistP256 | Algorithm::SkEd25519 => {
-                return Err("暂不支持 FIDO / 安全密钥私钥".to_string());
-            }
-            Algorithm::Other(name) => {
-                return Err(format!("不支持的密钥算法：{}", name.as_str()));
-            }
-            _ => {}
-        }
-
-        let encrypted = key.is_encrypted();
-        let cipher = encrypted.then(|| key.cipher().to_string());
-        let kdf_rounds = match key.kdf() {
-            russh::keys::ssh_key::Kdf::Bcrypt { rounds, .. } => Some(*rounds),
-            _ => None,
-        };
-        let algorithm = key.algorithm().as_str().to_string();
-        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-        let stored_text = key
-            .to_openssh(LineEnding::LF)
-            .map_err(|_| "无法规范化私钥内容".to_string())?;
+        let (normalized, inspection) = prepare_private_key(text)?;
 
         create_private_directory(directory)?;
-        let (id, path) = write_new_private_key(directory, stored_text.as_bytes())?;
+        let (id, path) = write_new_private_key(directory, normalized.as_bytes())?;
         if let Err(message) = verify_stored_key(&path) {
             let _ = std::fs::remove_file(&path);
             return Err(message);
@@ -243,11 +217,11 @@ impl RemoteKey {
             id,
             name,
             path: path.to_string_lossy().to_string(),
-            algorithm,
-            fingerprint,
-            encrypted,
-            cipher,
-            kdf_rounds,
+            algorithm: inspection.algorithm,
+            fingerprint: inspection.fingerprint,
+            encrypted: inspection.encrypted,
+            cipher: inspection.cipher,
+            kdf_rounds: inspection.kdf_rounds,
             managed: true,
             created_at: now_seconds(),
         })
@@ -264,6 +238,18 @@ pub struct KeyInspection {
     pub kdf_rounds: Option<u32>,
 }
 
+impl KeyInspection {
+    fn encrypted_unknown() -> Self {
+        Self {
+            encrypted: true,
+            algorithm: String::new(),
+            fingerprint: String::new(),
+            cipher: None,
+            kdf_rounds: None,
+        }
+    }
+}
+
 impl RemoteKey {
     /// 读取磁盘上的密钥并判断它实际是否需要口令。
     ///
@@ -271,36 +257,33 @@ impl RemoteKey {
     pub fn inspect_file(path: &Path) -> Result<KeyInspection, String> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("无法读取私钥 {}：{error}", path.display()))?;
-        if text.contains("-----BEGIN OPENSSH PRIVATE KEY-----")
-            && let Ok(normalized) = normalize_private_key_text(&text)
-            && let Ok(key) = PrivateKey::from_openssh(normalized.as_bytes())
-        {
-            return Ok(inspection_from_key(&key));
+        inspect_key_text(&text)
+    }
+}
+
+fn prepare_private_key(text: &str) -> Result<(String, KeyInspection), String> {
+    let normalized = normalize_private_key_text(text)?;
+    let inspection = inspect_key_text(&normalized)?;
+    Ok((normalized, inspection))
+}
+
+fn inspect_key_text(text: &str) -> Result<KeyInspection, String> {
+    let normalized = normalize_private_key_text(text)?;
+    if let Ok(key) = PrivateKey::from_openssh(normalized.as_bytes()) {
+        reject_unsupported_algorithm(&key)?;
+        return Ok(inspection_from_key(&key));
+    }
+    match russh::keys::decode_secret_key(&normalized, None) {
+        Ok(key) => {
+            reject_unsupported_algorithm(&key)?;
+            Ok(inspection_from_key(&key))
         }
-        match russh::keys::decode_secret_key(&text, None) {
-            Ok(key) => Ok(inspection_from_key(&key)),
-            Err(russh::keys::Error::KeyIsEncrypted) => Ok(KeyInspection {
-                encrypted: true,
-                algorithm: String::new(),
-                fingerprint: String::new(),
-                cipher: None,
-                kdf_rounds: None,
-            }),
-            Err(error) => {
-                if key_text_is_encrypted(&text) {
-                    Ok(KeyInspection {
-                        encrypted: true,
-                        algorithm: String::new(),
-                        fingerprint: String::new(),
-                        cipher: None,
-                        kdf_rounds: None,
-                    })
-                } else {
-                    Err(format!(
-                        "私钥无法解析：{}",
-                        map_key_load_error(error).message()
-                    ))
-                }
+        Err(russh::keys::Error::KeyIsEncrypted) => Ok(KeyInspection::encrypted_unknown()),
+        Err(error) => {
+            if key_text_is_encrypted(&normalized) {
+                Ok(KeyInspection::encrypted_unknown())
+            } else {
+                Err(map_key_load_error(error).message())
             }
         }
     }
@@ -320,28 +303,39 @@ fn inspection_from_key(key: &PrivateKey) -> KeyInspection {
     }
 }
 
-/// 把用户粘贴内容整理成严格的 OpenSSH PEM，并按格式给出中文错误。
+fn reject_unsupported_algorithm(key: &PrivateKey) -> Result<(), String> {
+    match key.algorithm() {
+        Algorithm::Dsa => Err("暂不支持 DSA 私钥".to_string()),
+        Algorithm::SkEcdsaSha2NistP256 | Algorithm::SkEd25519 => {
+            Err("暂不支持 FIDO / 安全密钥私钥".to_string())
+        }
+        Algorithm::Other(name) => Err(format!("不支持的密钥算法：{}", name.as_str())),
+        _ => Ok(()),
+    }
+}
+
+/// 找到第一个支持的私钥头，保留原文格式（OpenSSH/PEM/PKCS#8/PPK）并规范化换行。
 fn normalize_private_key_text(text: &str) -> Result<String, String> {
-    let begin = "-----BEGIN OPENSSH PRIVATE KEY-----";
-    let end = "-----END OPENSSH PRIVATE KEY-----";
+    const MARKERS: [&str; 6] = [
+        "-----BEGIN OPENSSH PRIVATE KEY-----",
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "-----BEGIN EC PRIVATE KEY-----",
+        "-----BEGIN PRIVATE KEY-----",
+        "-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        "PuTTY-User-Key-File-",
+    ];
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     if text.len() > 32 * 1024 {
         return Err("私钥内容不能超过 32 KiB".to_string());
     }
-    let Some(start) = text.find(begin) else {
-        return Err(classify_non_openssh_key(text));
+    let Some(start) = MARKERS.iter().filter_map(|marker| text.find(marker)).min() else {
+        return Err(classify_unsupported_key(text));
     };
-    let text = &text[start..];
-    let Some(end_at) = text.find(end) else {
-        return Err("私钥结尾缺少 -----END OPENSSH PRIVATE KEY-----".to_string());
-    };
-    let after = &text[end_at + end.len()..];
-    if !after.trim().is_empty() {
-        return Err("私钥 END 行之后有多余内容".to_string());
-    }
-    let normalized = text[..end_at + end.len()]
+    let normalized = text[start..]
         .replace("\r\n", "\n")
         .replace('\r', "\n")
+        .trim()
+        .to_string()
         + "\n";
     if normalized.len() > 32 * 1024 {
         return Err("私钥内容不能超过 32 KiB".to_string());
@@ -349,39 +343,41 @@ fn normalize_private_key_text(text: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-/// 区分常见的不支持格式，避免把原始解析错误直接展示给用户。
-fn classify_non_openssh_key(text: &str) -> String {
-    if text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
-        "这是带口令的 PKCS#8 私钥；ElyCode 仅支持 OpenSSH 格式，请用 ssh-keygen -p -m OpenSSH 转换"
-            .to_string()
-    } else if text.contains("-----BEGIN RSA PRIVATE KEY-----")
-        || text.contains("-----BEGIN PRIVATE KEY-----")
-        || text.contains("-----BEGIN EC PRIVATE KEY-----")
-    {
-        "这是 PKCS#1 / PKCS#8 私钥；请用 ssh-keygen -p -m OpenSSH 转换为 OpenSSH 格式".to_string()
-    } else if text.contains("PuTTY-User-Key-File") {
-        "这是 PuTTY PPK 私钥；请用 PuTTYgen 导出 OpenSSH 格式".to_string()
+/// 区分证书、公钥和不支持的私钥格式。
+fn classify_unsupported_key(text: &str) -> String {
+    if text.contains("-----BEGIN DSA PRIVATE KEY-----") {
+        "暂不支持 DSA 私钥".to_string()
+    } else if text.contains("---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----") {
+        "暂不支持 SSH2 私钥格式，请转换为 OpenSSH、PEM/PKCS#8 或 PuTTY PPK".to_string()
     } else if text.contains("-----BEGIN OPENSSH CERTIFICATE-----")
         || text.contains("-----BEGIN CERTIFICATE-----")
     {
         "这是 SSH 证书，不是私钥".to_string()
-    } else if text.contains("-----BEGIN PUBLIC KEY-----") {
+    } else if text.contains("-----BEGIN PUBLIC KEY-----")
+        || text.trim_start().starts_with("ssh-")
+        || text.trim_start().starts_with("ecdsa-")
+    {
         "这是公钥，不是私钥".to_string()
     } else {
-        "未找到 -----BEGIN OPENSSH PRIVATE KEY-----，请粘贴 OpenSSH 格式的私钥".to_string()
+        "未找到支持的 SSH 私钥格式（OpenSSH、PKCS#1/PKCS#8 或 PuTTY PPK）".to_string()
     }
 }
 
-fn key_parse_message(error: russh::keys::ssh_key::Error) -> String {
-    use russh::keys::ssh_key::Error as KeyError;
-    match error {
-        KeyError::PublicKey => "私钥的公私钥部分不匹配，文件可能已损坏".to_string(),
-        KeyError::AlgorithmUnknown | KeyError::AlgorithmUnsupported { .. } => {
-            "不支持的密钥算法".to_string()
-        }
-        KeyError::Crypto => "私钥内容损坏或口令错误".to_string(),
-        _ => "私钥格式无法解析，请确认是有效的 OpenSSH 私钥".to_string(),
+fn key_text_is_encrypted(text: &str) -> bool {
+    if text.trim_start().starts_with("PuTTY-User-Key-File-") {
+        let encryption = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Encryption:"))
+            .map(str::trim)
+            .unwrap_or("none");
+        return !encryption.eq_ignore_ascii_case("none");
     }
+    if let Ok(key) = PrivateKey::from_openssh(text.as_bytes()) {
+        return key.is_encrypted();
+    }
+    text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+        || text.contains("Proc-Type: 4,ENCRYPTED")
+        || text.contains("DEK-Info:")
 }
 
 fn create_private_directory(directory: &Path) -> Result<(), String> {
@@ -441,9 +437,7 @@ fn write_new_private_key(directory: &Path, bytes: &[u8]) -> Result<(String, Path
 fn verify_stored_key(path: &Path) -> Result<(), String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("无法回读密钥文件 {}：{error}", path.display()))?;
-    PrivateKey::from_openssh(text.as_bytes())
-        .map(|_| ())
-        .map_err(|_| "密钥文件写入后校验失败，已删除".to_string())
+    inspect_key_text(&text).map(|_| ())
 }
 
 /// 一次连接/操作需要的凭据；只在内存中停留。
@@ -476,7 +470,9 @@ impl KeyLoadError {
         match self {
             Self::NeedPassphrase => "私钥需要口令".to_string(),
             Self::BadPassphrase => "私钥口令错误".to_string(),
-            Self::UnsupportedFormat => "私钥格式无法识别，请使用 OpenSSH 格式的私钥".to_string(),
+            Self::UnsupportedFormat => {
+                "私钥格式无法识别；支持 OpenSSH、PKCS#1/PKCS#8 与 PuTTY PPK".to_string()
+            }
             Self::Invalid => "私钥无效或不受支持".to_string(),
         }
     }
@@ -513,15 +509,6 @@ fn decode_key_for_connect(text: &str, secret: Option<&str>) -> Result<PrivateKey
             }
         }
     }
-}
-
-/// 识别加密私钥，包括旧设置里可能存在的 PKCS#8 / 传统 PEM。
-fn key_text_is_encrypted(text: &str) -> bool {
-    if let Ok(key) = PrivateKey::from_openssh(text.as_bytes()) {
-        return key.is_encrypted();
-    }
-    text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
-        || text.contains("Proc-Type: 4,ENCRYPTED")
 }
 
 fn map_key_load_error(error: russh::keys::Error) -> KeyLoadError {
@@ -1607,6 +1594,38 @@ mod tests {
     }
 
     #[test]
+    fn pkcs8_and_encrypted_pkcs8_keys_are_stored() {
+        let dir = temp_dir("pkcs8");
+        let key = test_key();
+        let mut pem = Vec::new();
+        russh::keys::encode_pkcs8_pem(&key, &mut pem).expect("encode pkcs8");
+        let plain = String::from_utf8(pem).expect("utf8 pkcs8");
+        let stored = RemoteKey::store_from_text(&dir, "pkcs8", &plain).expect("store pkcs8");
+        assert!(!stored.encrypted);
+        assert_eq!(stored.algorithm, "ssh-ed25519");
+        assert_eq!(
+            stored.fingerprint,
+            key.fingerprint(HashAlg::Sha256).to_string()
+        );
+
+        let mut encrypted = Vec::new();
+        russh::keys::encode_pkcs8_pem_encrypted(&key, b"test-pass", 16, &mut encrypted)
+            .expect("encode encrypted pkcs8");
+        let encrypted = String::from_utf8(encrypted).expect("utf8 encrypted pkcs8");
+        assert!(
+            russh::keys::decode_secret_key(&encrypted, Some("test-pass")).is_ok(),
+            "加密 PKCS#8 应能被连接层解锁"
+        );
+        let stored = RemoteKey::store_from_text(&dir, "pkcs8-encrypted", &encrypted)
+            .expect("store encrypted");
+        assert!(stored.encrypted);
+        assert!(stored.fingerprint.is_empty());
+        let inspected = RemoteKey::inspect_file(&stored.path()).expect("inspect encrypted pkcs8");
+        assert!(inspected.encrypted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pasted_text_is_normalized_before_storage() {
         let dir = temp_dir("normalize");
         let pem = openssh(&test_key());
@@ -1633,7 +1652,7 @@ mod tests {
             RemoteKey::store_from_text(
                 &dir,
                 "key",
-                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n"
+                "-----BEGIN DSA PRIVATE KEY-----\nAAAA\n-----END DSA PRIVATE KEY-----\n"
             )
             .is_err()
         );
