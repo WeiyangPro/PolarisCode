@@ -4,12 +4,14 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
+    time::{Duration, Instant},
 };
 
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant, IconButton},
+    data_display::Meter,
     editor::{CodeEditor, EditorEvent, LineNumbers},
-    forms::{Input, TextInput},
+    forms::{Choice, Input, Select, TextInput},
     primitives::{Backdrop, Icon, IconName},
     shell::{ColumnShell, ResizeBorder, ShellColumn},
     terminal::{Launch, Terminal},
@@ -17,11 +19,15 @@ use ely_gpui_component::{
 };
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, ExternalPaths, Focusable, FontWeight,
-    IntoElement, MouseButton, ParentElement, Pixels, Render, SharedString, Styled, Subscription,
-    Window, div, prelude::*, px,
+    IntoElement, MouseButton, ParentElement, PathBuilder, Pixels, Render, SharedString, Styled,
+    Subscription, Window, canvas, div, point, prelude::*, px,
 };
 
 use crate::{
+    monitor::{
+        CHART_POINTS, MonitorPhase, MonitorState, format_kib, format_load, format_percent,
+        format_rate, format_uptime,
+    },
     remote::{
         RemoteConnection, RemoteCredentials, RemoteEntry, RemoteEvent, RemoteSession, breadcrumbs,
         join_path, parent_path, valid_remote_name,
@@ -76,6 +82,24 @@ enum RemoteOverlay {
     CloseDoc {
         ix: usize,
     },
+    StopMonitor,
+}
+
+/// 远程窗口底部 dock 的标签。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum DockTab {
+    #[default]
+    Terminal,
+    Performance,
+}
+
+/// 性能面板右侧进程表的排序方式。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ProcessTab {
+    #[default]
+    Memory,
+    Cpu,
+    Command,
 }
 
 /// 一个独立的远程工作窗口。
@@ -95,6 +119,10 @@ pub struct RemoteWindow {
     pending_doc: Option<(String, String)>,
     overlay: RemoteOverlay,
     focus_terminal: bool,
+    dock_tab: DockTab,
+    monitor: MonitorState,
+    monitor_loop_started: bool,
+    monitor_process_tab: ProcessTab,
 }
 
 impl RemoteWindow {
@@ -148,7 +176,7 @@ impl RemoteWindow {
                 error: false,
             },
         };
-        let mut this = Self {
+        let this = Self {
             connection,
             settings,
             local_dir,
@@ -164,14 +192,21 @@ impl RemoteWindow {
             pending_doc: None,
             overlay: RemoteOverlay::None,
             focus_terminal: true,
+            dock_tab: DockTab::Terminal,
+            monitor: MonitorState::new(),
+            monitor_loop_started: false,
+            monitor_process_tab: ProcessTab::Memory,
         };
-        let _ = &mut this;
         if let Some(events) = events {
-            let entity = cx.entity();
-            cx.spawn(async move |_, cx| {
+            cx.spawn(async move |weak, cx| {
                 let events = events;
                 while let Some(event) = events.recv().await {
-                    entity.update(cx, |this, cx| this.handle_event(event, cx));
+                    if weak
+                        .update(cx, |this, cx| this.handle_event(event, cx))
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
             })
             .detach();
@@ -191,6 +226,7 @@ impl RemoteWindow {
                 self.cwd = path;
                 self.entries = entries;
                 self.sftp_connected = true;
+                self.monitor.on_connected(Instant::now());
                 self.status = RemoteStatus {
                     text: "已连接".into(),
                     error: false,
@@ -277,11 +313,22 @@ impl RemoteWindow {
                 };
             }
             RemoteEvent::Error { context, message } => {
+                if context == "连接" {
+                    self.sftp_connected = false;
+                    self.monitor.on_disconnected(Instant::now());
+                }
                 self.status = RemoteStatus {
                     text: format!("{context}：{message}").into(),
                     error: true,
                 };
             }
+            RemoteEvent::MonitorStarted { seq } => {
+                self.monitor.on_started(seq, Instant::now());
+            }
+            RemoteEvent::Monitor { seq, result } => match result {
+                Ok(sample) => self.monitor.on_sample(seq, sample, Instant::now()),
+                Err(error) => self.monitor.on_error(seq, error, Instant::now()),
+            },
         }
         cx.notify();
     }
@@ -415,6 +462,84 @@ impl RemoteWindow {
             error,
         };
         cx.notify();
+    }
+
+    fn ensure_monitor_loop(&mut self, cx: &mut Context<Self>) {
+        if self.monitor_loop_started {
+            return;
+        }
+        self.monitor_loop_started = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if this.update(cx, |this, cx| this.poll_monitor(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// 每秒检查监控是否到点；请求在途时不会重复发送。
+    fn poll_monitor(&mut self, cx: &mut Context<Self>) {
+        if !self.monitor.enabled() {
+            return;
+        }
+        let now = Instant::now();
+        if !self.sftp_connected {
+            if self
+                .session
+                .as_ref()
+                .is_none_or(|session| !session.is_alive())
+            {
+                self.monitor.on_disconnected(now);
+                cx.notify();
+            }
+            return;
+        }
+        if self
+            .session
+            .as_ref()
+            .is_none_or(|session| !session.is_alive())
+        {
+            self.monitor.on_disconnected(now);
+            cx.notify();
+            return;
+        }
+        if let Some(seq) = self.monitor.tick(now)
+            && let Some(session) = &self.session
+        {
+            session.monitor(seq);
+        }
+        cx.notify();
+    }
+
+    fn open_performance_tab(&mut self, cx: &mut Context<Self>) {
+        self.dock_tab = DockTab::Performance;
+        if !self.monitor.ever_started() {
+            self.monitor.start(Instant::now());
+        }
+        self.ensure_monitor_loop(cx);
+        cx.notify();
+    }
+
+    fn start_monitor(&mut self, cx: &mut Context<Self>) {
+        self.monitor.start(Instant::now());
+        self.ensure_monitor_loop(cx);
+        cx.notify();
+    }
+
+    fn retry_monitor(&mut self, cx: &mut Context<Self>) {
+        self.monitor.retry(Instant::now());
+        self.ensure_monitor_loop(cx);
+        cx.notify();
+    }
+
+    fn request_stop_monitor(&mut self, cx: &mut Context<Self>) {
+        if self.monitor.enabled() {
+            self.overlay = RemoteOverlay::StopMonitor;
+            cx.notify();
+        }
     }
 
     fn close_doc(&mut self, ix: usize, cx: &mut Context<Self>) {
@@ -691,7 +816,670 @@ impl RemoteWindow {
             .into_any_element()
     }
 
-    fn main_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn monitor_controls(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let text_xs = cx.theme().text_size(TextSize::Xs);
+        let this = cx.entity();
+        let phase = self.monitor.phase();
+        let enabled = self.monitor.enabled();
+        let can_retry =
+            matches!(phase, MonitorPhase::Retrying | MonitorPhase::Failed) && self.sftp_connected;
+        let interval = self.monitor.interval_secs().to_string();
+        let choices = crate::monitor::MONITOR_INTERVALS
+            .iter()
+            .map(|secs| {
+                let label = match secs {
+                    1 => "1 秒（实时）",
+                    5 => "5 秒",
+                    15 => "15 秒（低频）",
+                    30 => "30 秒",
+                    60 => "60 秒",
+                    _ => "5 秒",
+                };
+                Choice::new(secs.to_string(), label)
+            })
+            .collect::<Vec<_>>();
+        let interval_select = {
+            let this = this.clone();
+            Select::new("remote-monitor-interval", choices)
+                .label("采样间隔")
+                .selected(interval)
+                .size(ControlSize::Sm)
+                .on_change(move |value, _, cx| {
+                    let Ok(secs) = value.parse::<u64>() else {
+                        return;
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        this.monitor.set_interval(secs, Instant::now());
+                        cx.notify();
+                    });
+                })
+        };
+        let phase_color = match phase {
+            MonitorPhase::Healthy => colors.success,
+            MonitorPhase::Starting | MonitorPhase::Retrying => colors.warning,
+            MonitorPhase::Stopped | MonitorPhase::NotStarted => colors.fg_subtle,
+            MonitorPhase::Failed | MonitorPhase::Disconnected => colors.danger,
+            MonitorPhase::Unsupported => colors.warning,
+        };
+        let retry = can_retry.then(|| {
+            let this = this.clone();
+            IconButton::new("remote-monitor-retry", IconName::RefreshCw)
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .tooltip("重试")
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.retry_monitor(cx));
+                })
+                .into_any_element()
+        });
+        let power = {
+            let this = this.clone();
+            IconButton::new("remote-monitor-power", IconName::Power)
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .tooltip(if enabled {
+                    "停止监控"
+                } else {
+                    "启动监控"
+                })
+                .disabled(!self.sftp_connected && !enabled)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.monitor.enabled() {
+                            this.request_stop_monitor(cx);
+                        } else {
+                            this.start_monitor(cx);
+                        }
+                    });
+                })
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().size(px(6.0)).rounded_full().bg(phase_color))
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_subtle)
+                    .child(phase.short_label()),
+            )
+            .child(div().w(px(96.0)).child(interval_select))
+            .children(retry)
+            .child(power)
+            .into_any_element()
+    }
+
+    fn performance_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let text_xs = theme.text_size(TextSize::Xs);
+        let text_sm = theme.text_size(TextSize::Sm);
+        let mono = theme.mono_family.clone();
+        let now = Instant::now();
+        let phase = self.monitor.phase();
+        let partial = self.monitor.view().is_some_and(|view| view.partial);
+        let stale = self.monitor.is_stale(now);
+        let seconds_ago = self.monitor.seconds_since_sample(now);
+        let last_error = self.monitor.last_error().map(str::to_string);
+        let failures = self.monitor.failures();
+        let max_attempts = self.monitor.max_attempts();
+        let view = self.monitor.view().cloned();
+        let history: Vec<(f64, f64, bool)> = self
+            .monitor
+            .history()
+            .iter()
+            .rev()
+            .take(CHART_POINTS)
+            .rev()
+            .map(|point| (point.rx_bps, point.tx_bps, point.break_before))
+            .collect();
+        let this = cx.entity();
+        let process_tab = self.monitor_process_tab;
+
+        let phase_overlay = (phase != MonitorPhase::Healthy).then(|| {
+            let retry_this = this.clone();
+            let retry = matches!(phase, MonitorPhase::Retrying | MonitorPhase::Failed).then(|| {
+                Button::new("remote-monitor-overlay-retry", "重试")
+                    .size(ControlSize::Sm)
+                    .variant(ButtonVariant::Secondary)
+                    .on_click(move |_, _, cx| {
+                        let _ = retry_this.update(cx, |this, cx| this.retry_monitor(cx));
+                    })
+                    .into_any_element()
+            });
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .p_4()
+                .bg(colors.overlay.opacity(0.94))
+                .child(
+                    div()
+                        .text_size(text_sm)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.fg)
+                        .child(phase.label()),
+                )
+                .child(
+                    div()
+                        .max_w(px(520.0))
+                        .text_size(text_xs)
+                        .text_color(if phase == MonitorPhase::Unsupported {
+                            colors.fg_subtle
+                        } else if last_error.is_some() {
+                            colors.danger
+                        } else {
+                            colors.fg_subtle
+                        })
+                        .child(if phase == MonitorPhase::Retrying {
+                            format!(
+                                "已连续失败 {}/{} 次，等待下一次重试；仅恢复监控通道，不会主动重连 SSH 终端。",
+                                failures.min(max_attempts),
+                                max_attempts
+                            )
+                        } else if phase == MonitorPhase::Unsupported {
+                            last_error
+                                .clone()
+                                .unwrap_or_else(|| phase.description().to_string())
+                        } else {
+                            phase.description().to_string()
+                        }),
+                )
+                .children(
+                    matches!(
+                        phase,
+                        MonitorPhase::Retrying | MonitorPhase::Failed | MonitorPhase::Disconnected
+                    )
+                    .then_some(last_error.clone())
+                    .flatten()
+                    .map(|error| {
+                        div()
+                            .max_w(px(420.0))
+                            .text_size(text_xs)
+                            .text_color(colors.danger)
+                            .child(error)
+                    }),
+                )
+                .children(retry)
+                .into_any_element()
+        });
+
+        let left = if let Some(view) = &view {
+            let cpu_share = view.cpu_percent.unwrap_or(0.0) / 100.0;
+            let cpu_detail = match view.cpu_percent {
+                Some(_) => format!(
+                    "{} · {} 核",
+                    format_percent(view.cpu_percent),
+                    view.cpu_count
+                ),
+                None if view.partial => format!("不支持 · {} 核", view.cpu_count),
+                None => format!("采样中… · {} 核", view.cpu_count),
+            };
+            let memory_share = view
+                .memory
+                .as_ref()
+                .map(|memory| {
+                    if memory.total_kib == 0 {
+                        0.0
+                    } else {
+                        (memory.used_kib as f64 / memory.total_kib as f64) as f32
+                    }
+                })
+                .unwrap_or(0.0);
+            let memory_detail = view
+                .memory
+                .as_ref()
+                .map(|memory| {
+                    format!(
+                        "{} / {}",
+                        format_kib(memory.used_kib),
+                        format_kib(memory.total_kib)
+                    )
+                })
+                .unwrap_or_else(|| {
+                    if view.partial {
+                        "不支持".to_string()
+                    } else {
+                        "—".to_string()
+                    }
+                });
+            let swap_share = view.swap.as_ref().map(|swap| swap.share()).unwrap_or(0.0);
+            let swap_detail = view
+                .swap
+                .as_ref()
+                .map(|swap| {
+                    format!(
+                        "{} / {}",
+                        format_kib(swap.used_kib),
+                        format_kib(swap.total_kib)
+                    )
+                })
+                .unwrap_or_else(|| "无交换分区".to_string());
+            let disk_share = view.disk.as_ref().map(|disk| disk.share()).unwrap_or(0.0);
+            let disk_detail = view
+                .disk
+                .as_ref()
+                .map(|disk| {
+                    format!(
+                        "{} / {} · {}",
+                        format_kib(disk.used_kib),
+                        format_kib(disk.total_kib),
+                        view.disk_mount
+                    )
+                })
+                .unwrap_or_else(|| {
+                    if view.partial {
+                        "不支持".to_string()
+                    } else {
+                        "—".to_string()
+                    }
+                });
+            let load = view
+                .load
+                .map(format_load)
+                .unwrap_or_else(|| "—".to_string());
+            let uptime = view
+                .uptime_secs
+                .map(format_uptime)
+                .unwrap_or_else(|| "—".to_string());
+            let memory_legend = view.memory.as_ref().map(|memory| {
+                format!(
+                    "应用 {} · 缓存 {} · 内核 {}",
+                    format_kib(memory.app_kib),
+                    format_kib(memory.cache_kib),
+                    format_kib(memory.kernel_kib)
+                )
+            });
+            div()
+                .id("remote-monitor-left")
+                .w(px(200.0))
+                .h_full()
+                .min_h_0()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .overflow_y_scroll()
+                .child(
+                    Meter::new("remote-monitor-cpu", "CPU", cpu_share)
+                        .detail(cpu_detail)
+                        .thresholds(0.6, 0.85),
+                )
+                .child(
+                    Meter::new("remote-monitor-memory", "内存", memory_share)
+                        .detail(memory_detail)
+                        .thresholds(0.6, 0.85),
+                )
+                .children(memory_legend.map(|legend| {
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(colors.fg_subtle)
+                        .child(legend)
+                }))
+                .child(
+                    Meter::new("remote-monitor-swap", "交换", swap_share)
+                        .detail(swap_detail)
+                        .thresholds(0.6, 0.85),
+                )
+                .child(
+                    Meter::new("remote-monitor-disk", "磁盘", disk_share)
+                        .detail(disk_detail)
+                        .thresholds(0.75, 0.9),
+                )
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(colors.fg_subtle)
+                        .child(format!("运行 {uptime} · 负载 {load}")),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .w(px(200.0))
+                .h_full()
+                .min_h_0()
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(Meter::new("remote-monitor-cpu-empty", "CPU", 0.0).detail("—"))
+                .child(Meter::new("remote-monitor-memory-empty", "内存", 0.0).detail("—"))
+                .child(Meter::new("remote-monitor-swap-empty", "交换", 0.0).detail("—"))
+                .child(Meter::new("remote-monitor-disk-empty", "磁盘", 0.0).detail("—"))
+                .into_any_element()
+        };
+
+        let history_for_chart = history.clone();
+        let rx_color = colors.accent;
+        let tx_color = colors.danger;
+        let grid_color = colors.border.opacity(0.45);
+        let chart_max = history
+            .iter()
+            .flat_map(|point| [point.0, point.1])
+            .fold(0.0_f64, f64::max)
+            .max(1.0);
+        let chart = div()
+            .relative()
+            .h(px(66.0))
+            .w_full()
+            .rounded(theme.radius(Radius::Sm))
+            .border_1()
+            .border_color(colors.border.opacity(0.6))
+            .bg(colors.surface)
+            .overflow_hidden()
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let mut grid = PathBuilder::stroke(px(1.0));
+                        for share in [0.25_f32, 0.5, 0.75] {
+                            let y = bounds.top() + bounds.size.height * share;
+                            grid.move_to(point(bounds.left(), y));
+                            grid.line_to(point(bounds.right(), y));
+                        }
+                        if let Ok(path) = grid.build() {
+                            window.paint_path(path, grid_color);
+                        }
+                        let count = history_for_chart.len();
+                        if count < 2 {
+                            return;
+                        }
+                        let y = |value: f64| {
+                            bounds.top()
+                                + bounds.size.height
+                                    * (1.0 - (value / chart_max).clamp(0.0, 1.0) as f32)
+                        };
+                        for (series, color) in [(0usize, rx_color), (1usize, tx_color)] {
+                            let mut path =
+                                PathBuilder::stroke(if series == 0 { px(1.8) } else { px(1.4) });
+                            let mut open = false;
+                            for (ix, sample) in history_for_chart.iter().enumerate() {
+                                let value = if series == 0 { sample.0 } else { sample.1 };
+                                let x = bounds.left()
+                                    + bounds.size.width
+                                        * (ix as f32 / (count.saturating_sub(1)) as f32);
+                                if sample.2 {
+                                    open = false;
+                                }
+                                if open {
+                                    path.line_to(point(x, y(value)));
+                                } else {
+                                    path.move_to(point(x, y(value)));
+                                    open = true;
+                                }
+                            }
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, color);
+                            }
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(2.0))
+                    .left(px(4.0))
+                    .text_size(px(9.0))
+                    .text_color(colors.fg_subtle)
+                    .child(format_rate(chart_max)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(2.0))
+                    .left(px(4.0))
+                    .text_size(px(9.0))
+                    .text_color(colors.fg_subtle)
+                    .child("0 B/s"),
+            )
+            .when(history.len() < 2, |chart| {
+                chart.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .text_color(colors.fg_subtle)
+                        .child("正在收集网络样本…"),
+                )
+            });
+        let center = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_muted)
+                            .child("网络"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.0))
+                            .text_color(colors.fg_subtle)
+                            .child("总计"),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_size(text_xs)
+                    .child(div().text_color(tx_color).child(format!(
+                        "↑ {}",
+                        format_rate(view.as_ref().map(|view| view.net_tx_bps).unwrap_or(0.0))
+                    )))
+                    .child(div().text_color(rx_color).child(format!(
+                        "↓ {}",
+                        format_rate(view.as_ref().map(|view| view.net_rx_bps).unwrap_or(0.0))
+                    ))),
+            )
+            .child(chart)
+            .child(
+                div()
+                    .text_size(px(9.0))
+                    .text_color(if stale {
+                        colors.warning
+                    } else {
+                        colors.fg_subtle
+                    })
+                    .child(match seconds_ago {
+                        Some(seconds) => format!("最后更新：{seconds} 秒前"),
+                        None => "等待第一份监控数据".to_string(),
+                    }),
+            )
+            .children(partial.then(|| {
+                div()
+                    .text_size(px(9.0))
+                    .text_color(colors.warning)
+                    .child("仅部分指标：完整数据需要 Linux /proc")
+            }));
+
+        let mut processes = view
+            .as_ref()
+            .map(|view| view.processes.clone())
+            .unwrap_or_default();
+        match process_tab {
+            ProcessTab::Memory => {
+                processes.sort_by(|a, b| b.rss_kib.cmp(&a.rss_kib).then_with(|| a.pid.cmp(&b.pid)))
+            }
+            ProcessTab::Cpu => processes.sort_by(|a, b| {
+                b.cpu_percent
+                    .total_cmp(&a.cpu_percent)
+                    .then_with(|| a.pid.cmp(&b.pid))
+            }),
+            ProcessTab::Command => {
+                processes.sort_by(|a, b| a.command.to_lowercase().cmp(&b.command.to_lowercase()))
+            }
+        }
+        processes.truncate(4);
+        let tab_button =
+            |this: Entity<Self>, tab: ProcessTab, label: &'static str, active: bool| {
+                div()
+                    .id(SharedString::from(format!("remote-process-tab-{label}")))
+                    .flex()
+                    .flex_1()
+                    .h(px(20.0))
+                    .items_center()
+                    .justify_center()
+                    .rounded(theme.radius(Radius::Sm))
+                    .text_size(px(9.0))
+                    .text_color(if active {
+                        colors.accent
+                    } else {
+                        colors.fg_subtle
+                    })
+                    .when(active, |item| item.bg(colors.active))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| {
+                            this.monitor_process_tab = tab;
+                            cx.notify();
+                        });
+                    })
+                    .child(label)
+                    .into_any_element()
+            };
+        let mut process_rows = Vec::new();
+        for ix in 0..4 {
+            let row = processes.get(ix);
+            let value = row.map(|process| match process_tab {
+                ProcessTab::Memory => format_kib(process.rss_kib),
+                ProcessTab::Cpu => format_percent(Some(process.cpu_percent)),
+                ProcessTab::Command => format!("#{}", process.pid),
+            });
+            process_rows.push(
+                div()
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(10.0))
+                            .font_family(mono.clone())
+                            .text_color(if row.is_some() {
+                                colors.fg_muted
+                            } else {
+                                colors.fg_subtle
+                            })
+                            .child(
+                                row.map(|process| process.command.clone())
+                                    .unwrap_or_else(|| "—".to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(58.0))
+                            .text_size(px(9.0))
+                            .text_color(colors.fg_subtle)
+                            .child(value.unwrap_or_else(|| "—".to_string())),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let process_panel =
+            div()
+                .w(px(196.0))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(text_xs)
+                                .text_color(colors.fg_muted)
+                                .child("进程"),
+                        )
+                        .child(div().text_size(px(9.0)).text_color(colors.fg_subtle).child(
+                            format!(
+                                "{} 个",
+                                view.as_ref().map(|v| v.processes.len()).unwrap_or(0)
+                            ),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(tab_button(
+                            this.clone(),
+                            ProcessTab::Memory,
+                            "内存",
+                            process_tab == ProcessTab::Memory,
+                        ))
+                        .child(tab_button(
+                            this.clone(),
+                            ProcessTab::Cpu,
+                            "CPU",
+                            process_tab == ProcessTab::Cpu,
+                        ))
+                        .child(tab_button(
+                            this.clone(),
+                            ProcessTab::Command,
+                            "命令",
+                            process_tab == ProcessTab::Command,
+                        )),
+                )
+                .children(process_rows)
+                .child(
+                    div()
+                        .text_size(px(9.0))
+                        .text_color(colors.fg_subtle)
+                        .child("显示前 4 个进程"),
+                );
+
+        div()
+            .id("remote-monitor-body")
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .p_2()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .h_full()
+                    .child(left)
+                    .child(center)
+                    .child(process_panel),
+            )
+            .children(phase_overlay)
+            .into_any_element()
+    }
+
+    fn main_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
         let text_xs = cx.theme().text_size(TextSize::Xs);
         let text_sm = cx.theme().text_size(TextSize::Sm);
@@ -791,41 +1579,110 @@ impl RemoteWindow {
                 .child("从左侧选择远程文件开始编辑")
                 .into_any_element(),
         };
-        let terminal_header = div()
+        let terminal_tab = {
+            let this = this.clone();
+            let active = self.dock_tab == DockTab::Terminal;
+            div()
+                .id("remote-dock-terminal")
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(24.0))
+                .px_2()
+                .rounded(radius)
+                .cursor_pointer()
+                .text_size(text_xs)
+                .text_color(if active {
+                    colors.accent
+                } else {
+                    colors.fg_muted
+                })
+                .when(active, |tab| tab.bg(colors.active))
+                .hover(move |style| style.bg(colors.hover))
+                .on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.dock_tab = DockTab::Terminal;
+                        if let Some(terminal) = &this.terminal {
+                            window.focus(&terminal.read(cx).focus_handle(cx), cx);
+                        }
+                        cx.notify();
+                    });
+                })
+                .child(Icon::new(IconName::Terminal).size(IconSize::Xs))
+                .child("终端")
+        };
+        let performance_tab = {
+            let this = this.clone();
+            let active = self.dock_tab == DockTab::Performance;
+            div()
+                .id("remote-dock-performance")
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(px(24.0))
+                .px_2()
+                .rounded(radius)
+                .cursor_pointer()
+                .text_size(text_xs)
+                .text_color(if active {
+                    colors.accent
+                } else {
+                    colors.fg_muted
+                })
+                .when(active, |tab| tab.bg(colors.active))
+                .hover(move |style| style.bg(colors.hover))
+                .on_click(move |_, window, cx| {
+                    // 仅在终端持有焦点时释放，避免按键继续写入被隐藏的 SSH 终端。
+                    let terminal_focused = this.read_with(cx, |this, cx| {
+                        this.terminal.as_ref().is_some_and(|terminal| {
+                            terminal.read(cx).focus_handle(cx).is_focused(window)
+                        })
+                    });
+                    if terminal_focused {
+                        window.blur(cx);
+                    }
+                    let _ = this.update(cx, |this, cx| this.open_performance_tab(cx));
+                })
+                .child(Icon::new(IconName::Activity).size(IconSize::Xs))
+                .child("性能")
+        };
+        let dock_right = match self.dock_tab {
+            DockTab::Terminal => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_size(text_xs)
+                .child(
+                    div()
+                        .text_color(colors.fg_subtle)
+                        .child(self.connection.label()),
+                )
+                .child(
+                    div()
+                        .text_color(if self.status.error {
+                            colors.danger
+                        } else {
+                            colors.fg_subtle
+                        })
+                        .child(self.status.text.clone()),
+                )
+                .into_any_element(),
+            DockTab::Performance => self.monitor_controls(cx),
+        };
+        let dock_header = div()
             .flex_none()
             .flex()
             .items_center()
-            .justify_between()
+            .gap_1()
             .px_2()
             .py_1()
             .border_t_1()
             .border_b_1()
             .border_color(colors.border)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .text_size(text_xs)
-                    .text_color(colors.fg_muted)
-                    .child(Icon::new(IconName::Terminal).size(IconSize::Xs))
-                    .child("终端")
-                    .child(
-                        div()
-                            .text_color(colors.fg_subtle)
-                            .child(self.connection.label()),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(text_xs)
-                    .text_color(if self.status.error {
-                        colors.danger
-                    } else {
-                        colors.fg_subtle
-                    })
-                    .child(self.status.text.clone()),
-            );
+            .child(terminal_tab)
+            .child(performance_tab)
+            .child(div().flex_1())
+            .child(dock_right);
         let terminal = self
             .terminal
             .clone()
@@ -845,7 +1702,10 @@ impl RemoteWindow {
                     )
                     .into_any_element()
             });
-        let _ = window;
+        let dock_body = match self.dock_tab {
+            DockTab::Terminal => terminal,
+            DockTab::Performance => self.performance_view(cx),
+        };
         div()
             .flex()
             .flex_col()
@@ -858,8 +1718,8 @@ impl RemoteWindow {
                     .h(px(240.0))
                     .flex()
                     .flex_col()
-                    .child(terminal_header)
-                    .child(terminal),
+                    .child(dock_header)
+                    .child(dock_body),
             )
             .into_any_element()
     }
@@ -1331,6 +2191,73 @@ impl RemoteWindow {
                 let dismiss = cx.entity();
                 Some(
                     Backdrop::new("remote-delete-scrim")
+                        .on_dismiss(move |_, cx| {
+                            let _ = dismiss.update(cx, |this, cx| this.dismiss_overlay(cx));
+                        })
+                        .child(card)
+                        .into_any_element(),
+                )
+            }
+            RemoteOverlay::StopMonitor => {
+                self.overlay = RemoteOverlay::StopMonitor;
+                let this = cx.entity();
+                let cancel = {
+                    let this = this.clone();
+                    Button::new("remote-monitor-stop-cancel", "取消")
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Ghost)
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| this.dismiss_overlay(cx));
+                        })
+                };
+                let stop = {
+                    let this = this.clone();
+                    Button::new("remote-monitor-stop-confirm", "停止监控")
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Danger)
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.monitor.stop(Instant::now());
+                                this.overlay = RemoteOverlay::None;
+                                cx.notify();
+                            });
+                        })
+                };
+                let card = div()
+                    .w(px(480.0))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded(radius)
+                    .bg(colors.overlay)
+                    .border_1()
+                    .border_color(colors.border)
+                    .shadow(shadow)
+                    .child(
+                        div()
+                            .text_size(text_sm)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("停止监控"),
+                    )
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_muted)
+                            .child("停止当前窗口的监控采集和自动重试，不会主动断开或重连 SSH 终端。SSH 连接正常时，可通过右上角电源按钮启动监控。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_1()
+                            .child(cancel)
+                            .child(stop),
+                    )
+                    .into_any_element();
+                let dismiss = cx.entity();
+                Some(
+                    Backdrop::new("remote-monitor-stop-scrim")
                         .on_dismiss(move |_, cx| {
                             let _ = dismiss.update(cx, |this, cx| this.dismiss_overlay(cx));
                         })

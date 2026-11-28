@@ -103,7 +103,7 @@ pub struct Settings {
     /// 已保存的 SSH 服务器连接。
     #[serde(default)]
     pub remote_connections: Vec<RemoteConnection>,
-    /// 已导入或生成的 SSH 私钥元数据；私钥正文保存在磁盘文件中。
+    /// 保存在本机密钥库中的 SSH 私钥元数据；私钥正文保存在磁盘文件中。
     #[serde(default)]
     pub remote_keys: Vec<RemoteKey>,
     /// 编辑器代码字号，单位为 px。
@@ -173,12 +173,12 @@ impl Default for Settings {
     }
 }
 
-/// 设置文件所在的位置（前提是平台指定了配置文件夹）。
+/// 当前平台的 ElyCode 配置目录。
 ///
-/// Windows 将它保存在 `%APPDATA%` 下，macOS 保存在
-/// `~/Library/Application Support` 下，其他系统则保存在
-/// `$XDG_CONFIG_HOME` 或 `~/.config` 下。
-pub fn config_path() -> Option<PathBuf> {
+/// Windows 使用 `%APPDATA%\ElyCode`，macOS 使用
+/// `~/Library/Application Support/ElyCode`，其他系统使用
+/// `$XDG_CONFIG_HOME/ElyCode` 或 `~/.config/ElyCode`。
+pub fn config_dir() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
@@ -191,7 +191,41 @@ pub fn config_path() -> Option<PathBuf> {
             .map(PathBuf::from)
             .or_else(|| home.map(|home| home.join(".config")))
     }?;
-    Some(base.join("ElyCode").join("settings.json"))
+    Some(base.join("ElyCode"))
+}
+
+/// 设置文件所在的位置（前提是平台指定了配置文件夹）。
+pub fn config_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("settings.json"))
+}
+
+/// ElyCode 自己的 SSH 私钥库目录。
+///
+/// Windows 优先放在 `%LOCALAPPDATA%`，避免漫游配置把私钥同步到域服务器；
+/// 其他平台跟随配置目录。
+pub fn keys_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|base| base.join("ElyCode").join("keys"))
+            .or_else(|| config_dir().map(|dir| dir.join("keys")))
+    } else {
+        config_dir().map(|dir| dir.join("keys"))
+    }
+}
+
+/// 创建并收紧密钥库目录；Unix 上使用 0700。
+pub fn ensure_keys_dir() -> Result<PathBuf, String> {
+    let dir = keys_dir().ok_or_else(|| "当前平台没有可用的密钥库目录".to_string())?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("无法创建密钥库 {}：{error}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("无法限制密钥库权限 {}：{error}", dir.display()))?;
+    }
+    Ok(dir)
 }
 
 impl Settings {
@@ -436,6 +470,9 @@ mod tests {
                 algorithm: "ssh-ed25519".to_string(),
                 fingerprint: "SHA256:test".to_string(),
                 encrypted: false,
+                cipher: None,
+                kdf_rounds: None,
+                managed: false,
                 created_at: 1,
             }],
             ..Settings::default()

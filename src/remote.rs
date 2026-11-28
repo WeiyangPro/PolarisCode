@@ -1,4 +1,4 @@
-//! SSH / SFTP 远程连接：连接配置、密钥元数据和后台文件通道。
+//! SSH / SFTP 远程连接：连接配置、本机密钥库和后台文件通道。
 //!
 //! UI 只与本模块的 [`RemoteSession`] 和 [`RemoteEvent`] 通信；所有 SSH 握手、
 //! 认证和 SFTP 请求都在独立 Tokio 线程中完成，避免阻塞 GPUI。
@@ -13,7 +13,6 @@ use std::{
 };
 
 use async_channel::{Receiver, Sender};
-use rand::rng;
 use russh::{
     client::{self, Handle},
     keys::{
@@ -23,6 +22,8 @@ use russh::{
 };
 use russh_sftp::client::{Config as SftpConfig, SftpSession};
 use serde::{Deserialize, Serialize};
+
+use crate::monitor::{self, MonitorError, RawMetrics};
 
 /// 远程文本文件的大小上限，与本地编辑器一致。
 pub const MAX_REMOTE_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -129,7 +130,7 @@ impl RemoteConnection {
     }
 }
 
-/// 已导入或生成的 SSH 私钥；私钥正文不写入设置文件。
+/// 保存在本机密钥库中的 SSH 私钥元数据；私钥正文不写入设置文件。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteKey {
     /// 本地稳定 id。
@@ -138,22 +139,31 @@ pub struct RemoteKey {
     pub name: String,
     /// 私钥文件路径。
     pub path: String,
-    /// 算法名称，例如 ed25519。
+    /// 算法名称，例如 ssh-ed25519。
     #[serde(default)]
     pub algorithm: String,
-    /// SHA256 指纹；加密密钥无法在没有口令时读取。
+    /// SHA256 指纹；加密私钥的指纹来自明文信封，解密后才完成一致性验证。
     #[serde(default)]
     pub fingerprint: String,
     /// 私钥是否需要口令。
     #[serde(default)]
     pub encrypted: bool,
-    /// 导入时间，Unix 秒。
+    /// 加密算法，例如 aes256-ctr。
+    #[serde(default)]
+    pub cipher: Option<String>,
+    /// bcrypt KDF 轮数。
+    #[serde(default)]
+    pub kdf_rounds: Option<u32>,
+    /// 是否由 ElyCode 写入自己的密钥库；旧设置中的记录默认 false。
+    #[serde(default)]
+    pub managed: bool,
+    /// 创建时间，Unix 秒。
     #[serde(default)]
     pub created_at: u64,
 }
 
 impl RemoteKey {
-    /// 生成新的密钥记录 id。
+    /// 新的密钥记录 id；文件名也只使用这个 id。
     pub fn new_id() -> String {
         next_id("key")
     }
@@ -163,92 +173,303 @@ impl RemoteKey {
         PathBuf::from(&self.path)
     }
 
-    /// 生成一把 Ed25519 密钥，并写入用户选择的私钥路径及其 `.pub` 文件。
-    pub fn generate(path: &Path, name: String) -> Result<Self, String> {
+    /// 校验用户输入的密钥名称。
+    pub fn validate_name(name: &str) -> Result<String, String> {
         let name = name.trim();
         if name.is_empty() {
             return Err("请输入密钥名称".to_string());
         }
-        if path.as_os_str().is_empty() {
-            return Err("请选择私钥保存位置".to_string());
+        if name.chars().count() > 64 {
+            return Err("密钥名称不能超过 64 个字符".to_string());
         }
-        let key = PrivateKey::random(&mut rng(), Algorithm::Ed25519).map_err(|e| e.to_string())?;
-        let private = key
-            .to_openssh(LineEnding::LF)
-            .map_err(|e| format!("无法编码私钥：{e}"))?;
-        let public = key
-            .public_key()
-            .to_openssh()
-            .map_err(|e| format!("无法编码公钥：{e}"))?;
-        if let Some(parent) = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("无法创建 {}：{e}", parent.display()))?;
+        if name.chars().any(char::is_control) {
+            return Err("密钥名称不能包含控制字符".to_string());
         }
-        std::fs::write(path, private).map_err(|e| format!("无法写入 {}：{e}", path.display()))?;
-        lock_down_private_key(path);
-        let mut public_path = path.as_os_str().to_os_string();
-        public_path.push(".pub");
-        std::fs::write(&public_path, format!("{public}\n"))
-            .map_err(|e| format!("无法写入 {}：{e}", public_path.to_string_lossy()))?;
-        Ok(Self {
-            id: next_id("key"),
-            name: name.to_string(),
-            path: path.to_string_lossy().to_string(),
-            algorithm: key.public_key().algorithm().as_str().to_string(),
-            fingerprint: key.public_key().fingerprint(HashAlg::Sha256).to_string(),
-            encrypted: false,
-            created_at: now_seconds(),
+        Ok(name.to_string())
+    }
+
+    /// 检查是否已有相同算法与指纹的密钥。
+    pub fn find_duplicate<'a>(keys: &'a [Self], candidate: &Self) -> Option<&'a Self> {
+        if candidate.fingerprint.is_empty() {
+            return None;
+        }
+        keys.iter().find(|key| {
+            key.algorithm == candidate.algorithm
+                && !key.fingerprint.is_empty()
+                && key.fingerprint == candidate.fingerprint
         })
     }
 
-    /// 读取现有私钥的元数据；加密私钥保留路径并要求连接时输入口令。
-    pub fn import(path: &Path, name: String) -> Result<Self, String> {
-        let name = name.trim();
-        if name.is_empty() {
-            return Err("请输入密钥名称".to_string());
+    /// 解析用户粘贴的 OpenSSH 私钥，规范化后写入应用密钥库。
+    ///
+    /// `directory` 由调用方提供，生产环境使用 [`crate::settings::ensure_keys_dir`]，
+    /// 测试可传入临时目录。文件名只使用内部 id，绝不使用用户输入。
+    pub fn store_from_text(directory: &Path, name: &str, text: &str) -> Result<Self, String> {
+        let name = Self::validate_name(name)?;
+        let normalized = normalize_private_key_text(text)?;
+        let key = PrivateKey::from_openssh(normalized.as_bytes()).map_err(key_parse_message)?;
+
+        match key.algorithm() {
+            Algorithm::Dsa => return Err("暂不支持 DSA 私钥".to_string()),
+            Algorithm::SkEcdsaSha2NistP256 | Algorithm::SkEd25519 => {
+                return Err("暂不支持 FIDO / 安全密钥私钥".to_string());
+            }
+            Algorithm::Other(name) => {
+                return Err(format!("不支持的密钥算法：{}", name.as_str()));
+            }
+            _ => {}
         }
-        let text = std::fs::read_to_string(path)
-            .map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
-        if !text.contains("PRIVATE KEY") {
-            return Err("选中的文件不是 SSH 私钥".to_string());
+
+        let encrypted = key.is_encrypted();
+        let cipher = encrypted.then(|| key.cipher().to_string());
+        let kdf_rounds = match key.kdf() {
+            russh::keys::ssh_key::Kdf::Bcrypt { rounds, .. } => Some(*rounds),
+            _ => None,
+        };
+        let algorithm = key.algorithm().as_str().to_string();
+        let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+        let stored_text = key
+            .to_openssh(LineEnding::LF)
+            .map_err(|_| "无法规范化私钥内容".to_string())?;
+
+        create_private_directory(directory)?;
+        let (id, path) = write_new_private_key(directory, stored_text.as_bytes())?;
+        if let Err(message) = verify_stored_key(&path) {
+            let _ = std::fs::remove_file(&path);
+            return Err(message);
         }
-        match russh::keys::decode_secret_key(&text, None) {
-            Ok(key) => Ok(Self {
-                id: next_id("key"),
-                name: name.to_string(),
-                path: path.to_string_lossy().to_string(),
-                algorithm: key.public_key().algorithm().as_str().to_string(),
-                fingerprint: key.public_key().fingerprint(HashAlg::Sha256).to_string(),
-                encrypted: false,
-                created_at: now_seconds(),
-            }),
+
+        Ok(Self {
+            id,
+            name,
+            path: path.to_string_lossy().to_string(),
+            algorithm,
+            fingerprint,
+            encrypted,
+            cipher,
+            kdf_rounds,
+            managed: true,
+            created_at: now_seconds(),
+        })
+    }
+}
+
+/// 把用户粘贴内容整理成严格的 OpenSSH PEM，并按格式给出中文错误。
+fn normalize_private_key_text(text: &str) -> Result<String, String> {
+    let begin = "-----BEGIN OPENSSH PRIVATE KEY-----";
+    let end = "-----END OPENSSH PRIVATE KEY-----";
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if text.len() > 32 * 1024 {
+        return Err("私钥内容不能超过 32 KiB".to_string());
+    }
+    let Some(start) = text.find(begin) else {
+        return Err(classify_non_openssh_key(text));
+    };
+    let text = &text[start..];
+    let Some(end_at) = text.find(end) else {
+        return Err("私钥结尾缺少 -----END OPENSSH PRIVATE KEY-----".to_string());
+    };
+    let after = &text[end_at + end.len()..];
+    if !after.trim().is_empty() {
+        return Err("私钥 END 行之后有多余内容".to_string());
+    }
+    let normalized = text[..end_at + end.len()]
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        + "\n";
+    if normalized.len() > 32 * 1024 {
+        return Err("私钥内容不能超过 32 KiB".to_string());
+    }
+    Ok(normalized)
+}
+
+/// 区分常见的不支持格式，避免把原始解析错误直接展示给用户。
+fn classify_non_openssh_key(text: &str) -> String {
+    if text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+        "这是带口令的 PKCS#8 私钥；ElyCode 仅支持 OpenSSH 格式，请用 ssh-keygen -p -m OpenSSH 转换"
+            .to_string()
+    } else if text.contains("-----BEGIN RSA PRIVATE KEY-----")
+        || text.contains("-----BEGIN PRIVATE KEY-----")
+        || text.contains("-----BEGIN EC PRIVATE KEY-----")
+    {
+        "这是 PKCS#1 / PKCS#8 私钥；请用 ssh-keygen -p -m OpenSSH 转换为 OpenSSH 格式".to_string()
+    } else if text.contains("PuTTY-User-Key-File") {
+        "这是 PuTTY PPK 私钥；请用 PuTTYgen 导出 OpenSSH 格式".to_string()
+    } else if text.contains("-----BEGIN OPENSSH CERTIFICATE-----")
+        || text.contains("-----BEGIN CERTIFICATE-----")
+    {
+        "这是 SSH 证书，不是私钥".to_string()
+    } else if text.contains("-----BEGIN PUBLIC KEY-----") {
+        "这是公钥，不是私钥".to_string()
+    } else {
+        "未找到 -----BEGIN OPENSSH PRIVATE KEY-----，请粘贴 OpenSSH 格式的私钥".to_string()
+    }
+}
+
+fn key_parse_message(error: russh::keys::ssh_key::Error) -> String {
+    use russh::keys::ssh_key::Error as KeyError;
+    match error {
+        KeyError::PublicKey => "私钥的公私钥部分不匹配，文件可能已损坏".to_string(),
+        KeyError::AlgorithmUnknown | KeyError::AlgorithmUnsupported { .. } => {
+            "不支持的密钥算法".to_string()
+        }
+        KeyError::Crypto => "私钥内容损坏或口令错误".to_string(),
+        _ => "私钥格式无法解析，请确认是有效的 OpenSSH 私钥".to_string(),
+    }
+}
+
+fn create_private_directory(directory: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(directory)
+        .map_err(|error| format!("无法创建密钥库 {}：{error}", directory.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| format!("无法限制密钥库权限 {}：{error}", directory.display()))?;
+    }
+    Ok(())
+}
+
+/// 用 create_new 写入新文件，防止覆盖和符号链接；Unix 从创建起限制为 0600。
+fn write_new_private_key(directory: &Path, bytes: &[u8]) -> Result<(String, PathBuf), String> {
+    use std::io::Write as _;
+
+    for _ in 0..3 {
+        let id = RemoteKey::new_id();
+        let path = directory.join(format!("{id}.key"));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = match options.open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
-                if text.contains("ENCRYPTED") {
-                    Ok(Self {
-                        id: next_id("key"),
-                        name: name.to_string(),
-                        path: path.to_string_lossy().to_string(),
-                        algorithm: "encrypted".to_string(),
-                        fingerprint: String::new(),
-                        encrypted: true,
-                        created_at: now_seconds(),
-                    })
+                return Err(format!("无法创建私钥文件 {}：{error}", path.display()));
+            }
+        };
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(format!("无法写入私钥文件 {}：{error}", path.display()));
+        }
+        drop(file);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(error) =
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&path);
+                return Err(format!("无法限制私钥文件权限 {}：{error}", path.display()));
+            }
+        }
+        return Ok((id, path));
+    }
+    Err("无法分配不重复的密钥文件名".to_string())
+}
+
+fn verify_stored_key(path: &Path) -> Result<(), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("无法回读密钥文件 {}：{error}", path.display()))?;
+    PrivateKey::from_openssh(text.as_bytes())
+        .map(|_| ())
+        .map_err(|_| "密钥文件写入后校验失败，已删除".to_string())
+}
+
+/// 一次连接/操作需要的凭据；只在内存中停留。
+#[derive(Clone, Default)]
+pub struct RemoteCredentials {
+    /// 密码或私钥口令。
+    pub secret: Option<String>,
+}
+
+impl std::fmt::Debug for RemoteCredentials {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RemoteCredentials")
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+/// 从磁盘加载连接用私钥；先无口令解析，只有加密私钥才使用内存中的口令。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KeyLoadError {
+    NeedPassphrase,
+    BadPassphrase,
+    UnsupportedFormat,
+    Invalid,
+}
+
+impl KeyLoadError {
+    fn message(self) -> String {
+        match self {
+            Self::NeedPassphrase => "私钥需要口令".to_string(),
+            Self::BadPassphrase => "私钥口令错误".to_string(),
+            Self::UnsupportedFormat => "私钥格式无法识别，请使用 OpenSSH 格式的私钥".to_string(),
+            Self::Invalid => "私钥无效或不受支持".to_string(),
+        }
+    }
+}
+
+fn decode_key_for_connect(text: &str, secret: Option<&str>) -> Result<PrivateKey, KeyLoadError> {
+    let secret = secret.filter(|value| !value.is_empty());
+    if let Some(secret) = secret {
+        return match russh::keys::decode_secret_key(text, Some(secret)) {
+            Ok(key) => Ok(key),
+            Err(russh::keys::Error::KeyIsEncrypted) => Err(KeyLoadError::NeedPassphrase),
+            Err(error) => {
+                if key_text_is_encrypted(text)
+                    || matches!(
+                        &error,
+                        russh::keys::Error::SshKey(russh::keys::ssh_key::Error::Crypto)
+                    )
+                {
+                    Err(KeyLoadError::BadPassphrase)
                 } else {
-                    Err(format!("无法识别私钥：{error}"))
+                    Err(map_key_load_error(error))
                 }
+            }
+        };
+    }
+    match russh::keys::decode_secret_key(text, None) {
+        Ok(key) => Ok(key),
+        Err(russh::keys::Error::KeyIsEncrypted) => Err(KeyLoadError::NeedPassphrase),
+        Err(error) => {
+            if key_text_is_encrypted(text) {
+                Err(KeyLoadError::NeedPassphrase)
+            } else {
+                Err(map_key_load_error(error))
             }
         }
     }
 }
 
-/// 一次连接/操作需要的凭据；只在内存中停留。
-#[derive(Clone, Debug, Default)]
-pub struct RemoteCredentials {
-    /// 密码或私钥口令。
-    pub secret: Option<String>,
+/// 识别加密私钥，包括旧设置里可能存在的 PKCS#8 / 传统 PEM。
+fn key_text_is_encrypted(text: &str) -> bool {
+    if let Ok(key) = PrivateKey::from_openssh(text.as_bytes()) {
+        return key.is_encrypted();
+    }
+    text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+        || text.contains("Proc-Type: 4,ENCRYPTED")
+}
+
+fn map_key_load_error(error: russh::keys::Error) -> KeyLoadError {
+    use russh::keys::ssh_key::Error as SshKeyError;
+    match error {
+        russh::keys::Error::KeyIsEncrypted => KeyLoadError::NeedPassphrase,
+        russh::keys::Error::SshKey(SshKeyError::Crypto) => KeyLoadError::BadPassphrase,
+        russh::keys::Error::SshKey(SshKeyError::Encoding(_))
+        | russh::keys::Error::SshKey(SshKeyError::AlgorithmUnknown)
+        | russh::keys::Error::SshKey(SshKeyError::AlgorithmUnsupported { .. })
+        | russh::keys::Error::Der(_)
+        | russh::keys::Error::Pkcs8(_) => KeyLoadError::UnsupportedFormat,
+        _ => KeyLoadError::Invalid,
+    }
 }
 
 /// 远端文件或目录。
@@ -291,6 +512,7 @@ impl RemoteRequest {
             Self::Remove { .. } => "remove",
             Self::Upload { .. } => "upload",
             Self::Download { .. } => "download",
+            Self::Monitor { .. } => "monitor",
         }
     }
 }
@@ -325,6 +547,9 @@ enum RemoteRequest {
     Download {
         remote: String,
         local: PathBuf,
+    },
+    Monitor {
+        seq: u64,
     },
 }
 
@@ -396,6 +621,18 @@ pub enum RemoteEvent {
         context: String,
         /// 错误详情。
         message: String,
+    },
+    /// worker 已经真正开始执行监控采集，而不是还在请求队列中。
+    MonitorStarted {
+        /// 请求序号。
+        seq: u64,
+    },
+    /// 一次服务器性能采集完成；错误不覆盖 SFTP 状态栏。
+    Monitor {
+        /// 请求序号，用于丢弃过期响应。
+        seq: u64,
+        /// 采集结果。
+        result: Result<RawMetrics, MonitorError>,
     },
 }
 
@@ -509,6 +746,11 @@ impl RemoteSession {
     /// 下载远端文件。
     pub fn download(&self, remote: String, local: PathBuf) {
         self.send(RemoteRequest::Download { remote, local });
+    }
+
+    /// 请求一次服务器性能采样。
+    pub fn monitor(&self, seq: u64) {
+        self.send(RemoteRequest::Monitor { seq });
     }
 
     fn send(&self, request: RemoteRequest) {
@@ -654,25 +896,15 @@ async fn connect(
                 let path = key_path.ok_or_else(|| "找不到连接引用的私钥".to_string())?;
                 let text = std::fs::read_to_string(path)
                     .map_err(|error| format!("无法读取私钥 {}：{error}", path.display()))?;
-                let key = russh::keys::decode_secret_key(
-                    &text,
-                    credentials
-                        .secret
-                        .as_deref()
-                        .filter(|secret| !secret.is_empty()),
-                )
-                .map_err(|error| {
-                    if credentials.secret.as_deref().is_none_or(str::is_empty) {
-                        format!("私钥可能受口令保护：{error}")
-                    } else {
-                        format!("私钥或口令无效：{error}")
-                    }
-                })?;
+                let key = decode_key_for_connect(&text, credentials.secret.as_deref())
+                    .map_err(KeyLoadError::message)?;
+                // RSA 必须使用 SHA-256/rsa-sha2；传 None 会退回被现代服务器拒绝的 ssh-rsa。
+                let hash = key.algorithm().is_rsa().then_some(HashAlg::Sha256);
                 let result = tokio::time::timeout(
                     CONNECT_TIMEOUT,
                     handle.authenticate_publickey(
                         username,
-                        PrivateKeyWithHashAlg::new(Arc::new(key), None),
+                        PrivateKeyWithHashAlg::new(Arc::new(key), hash),
                     ),
                 )
                 .await
@@ -728,8 +960,7 @@ async fn run_worker(
     events: Sender<RemoteEvent>,
 ) {
     let _ = events.send(RemoteEvent::Connecting).await;
-    let (path, _handle, sftp) = match connect(&connection, key_path.as_deref(), &credentials).await
-    {
+    let (path, handle, sftp) = match connect(&connection, key_path.as_deref(), &credentials).await {
         Ok(value) => value,
         Err(message) => {
             let _ = events
@@ -754,6 +985,7 @@ async fn run_worker(
         }
     };
     let _ = events.send(RemoteEvent::Connected { path, entries }).await;
+    let monitor_prefix = monitor::marker_prefix();
 
     while let Ok(request) = requests.recv().await {
         log::debug!("远程：收到请求 {}", request.label());
@@ -887,10 +1119,154 @@ async fn run_worker(
                     }
                 }
             }
+            RemoteRequest::Monitor { seq } => {
+                let _ = events.send(RemoteEvent::MonitorStarted { seq }).await;
+                let result = collect_monitor(&handle, &monitor_prefix).await;
+                let _ = events.send(RemoteEvent::Monitor { seq, result }).await;
+            }
         }
         if events.is_closed() {
             return;
         }
+    }
+}
+
+async fn collect_monitor(
+    handle: &Handle<Handler>,
+    prefix: &str,
+) -> Result<RawMetrics, MonitorError> {
+    let command = monitor::monitor_command(prefix);
+    let output = exec_capture(handle, &command, monitor::MONITOR_TIMEOUT).await?;
+    match monitor::parse_metrics(&output, prefix) {
+        Err(MonitorError::NoOutput) => Err(MonitorError::Unsupported(
+            "远端 shell 无法执行 POSIX 性能采集脚本（需要 Linux /proc 与常见 POSIX 工具）；SFTP 与终端不受影响。"
+                .to_string(),
+        )),
+        result => result,
+    }
+}
+
+async fn exec_capture(
+    handle: &Handle<Handler>,
+    command: &str,
+    deadline: Duration,
+) -> Result<String, MonitorError> {
+    let started = std::time::Instant::now();
+    let mut channel = match tokio::time::timeout(deadline, handle.channel_open_session()).await {
+        Err(_) => return Err(MonitorError::Timeout),
+        Ok(Err(error)) => return Err(map_monitor_error(error)),
+        Ok(Ok(channel)) => channel,
+    };
+    match tokio::time::timeout(deadline, channel.exec(true, command)).await {
+        Err(_) => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
+            return Err(MonitorError::Timeout);
+        }
+        Ok(Err(error)) => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
+            return Err(map_monitor_error(error));
+        }
+        Ok(Ok(())) => {}
+    }
+    let remaining = deadline.saturating_sub(started.elapsed());
+    let result = tokio::time::timeout(remaining, async {
+        let mut stdout = Vec::new();
+        let mut exit_status = None;
+        let mut overflow = false;
+        let mut failure = false;
+        loop {
+            let Some(message) = channel.wait().await else {
+                break;
+            };
+            match message {
+                russh::ChannelMsg::Data { data } => {
+                    if stdout.len().saturating_add(data.len()) > monitor::MAX_MONITOR_OUTPUT {
+                        overflow = true;
+                        break;
+                    }
+                    stdout.extend_from_slice(&data);
+                }
+                russh::ChannelMsg::ExtendedData { ext, .. } if ext == 1 => {}
+                russh::ChannelMsg::ExitStatus { exit_status: code } => {
+                    exit_status = Some(code);
+                }
+                russh::ChannelMsg::ExitSignal { .. } => {
+                    exit_status = Some(255);
+                }
+                russh::ChannelMsg::Failure => {
+                    failure = true;
+                    break;
+                }
+                russh::ChannelMsg::Eof | russh::ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        (stdout, exit_status, overflow, failure)
+    })
+    .await;
+    let (stdout, exit_status, overflow, failure) = match result {
+        Err(_) => {
+            let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
+            return Err(MonitorError::Timeout);
+        }
+        Ok(value) => value,
+    };
+    // 正常结束也完成 CHANNEL_CLOSE，避免只发 EOF 的服务器一直占用会话通道。
+    let _ = tokio::time::timeout(Duration::from_secs(1), channel.close()).await;
+    if failure {
+        return Err(MonitorError::Unsupported(
+            "服务器拒绝执行监控命令".to_string(),
+        ));
+    }
+    if overflow {
+        return Err(MonitorError::Command(
+            "远端采集输出超过 256 KiB".to_string(),
+        ));
+    }
+    if let Some(code) = exit_status
+        && code != 0
+    {
+        let output = String::from_utf8_lossy(&stdout);
+        if !output.contains(monitor::MARKER_PREFIX) {
+            return Err(MonitorError::Unsupported(
+                "远端 shell 无法执行 POSIX 性能采集脚本（需要 Linux /proc 与常见 POSIX 工具）；SFTP 与终端不受影响。"
+                    .to_string(),
+            ));
+        }
+        return Err(match code {
+            126 | 127 => MonitorError::Unsupported(
+                "远端缺少必要的 POSIX 采集命令；SFTP 与终端不受影响。".to_string(),
+            ),
+            _ => MonitorError::Command(format!("远端采集命令执行失败（退出码 {code}）")),
+        });
+    }
+    if stdout.is_empty() {
+        return Err(MonitorError::NoOutput);
+    }
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+fn map_monitor_error(error: russh::Error) -> MonitorError {
+    match error {
+        russh::Error::ChannelOpenFailure(
+            russh::ChannelOpenFailure::AdministrativelyProhibited
+            | russh::ChannelOpenFailure::ResourceShortage,
+        ) => MonitorError::Unsupported(
+            "服务器限制了并发 SSH 通道（MaxSessions），无法采集性能数据。".to_string(),
+        ),
+        russh::Error::Disconnect
+        | russh::Error::HUP
+        | russh::Error::ConnectionTimeout
+        | russh::Error::KeepaliveTimeout
+        | russh::Error::InactivityTimeout
+        | russh::Error::SendError
+        | russh::Error::IO(_) => {
+            MonitorError::Disconnected("SSH 连接已断开，请重新打开远程窗口".to_string())
+        }
+        russh::Error::RequestDenied => {
+            MonitorError::Unsupported("服务器拒绝执行监控命令".to_string())
+        }
+        other => MonitorError::Command(format!("无法执行监控命令：{other}")),
     }
 }
 
@@ -981,7 +1357,7 @@ async fn timeout_op<T>(
 /// 校验 SFTP 中新建或改名使用的单段名称。
 pub fn valid_remote_name(name: &str) -> bool {
     let name = name.trim();
-    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains(' ')
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
 }
 
 /// 拼接 POSIX 远端路径。
@@ -1021,6 +1397,11 @@ pub fn breadcrumbs(path: &str) -> Vec<(String, String)> {
     crumbs
 }
 
+/// 监控标记使用的短 nonce；必须只包含安全字符。
+pub fn monitor_nonce() -> String {
+    next_id("mon")
+}
+
 fn next_id(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -1040,37 +1421,214 @@ fn now_seconds() -> u64 {
         .as_secs()
 }
 
-#[cfg(unix)]
-fn lock_down_private_key(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-}
-
-#[cfg(not(unix))]
-fn lock_down_private_key(_path: &Path) {}
-
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{
+        path::{Path, PathBuf},
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
-    use super::{join_path, parent_path, valid_remote_name};
+    use russh::keys::{
+        HashAlg, PrivateKey,
+        ssh_key::{Algorithm, LineEnding},
+    };
+
+    use super::{
+        KeyLoadError, RemoteCredentials, RemoteKey, decode_key_for_connect, join_path, parent_path,
+        valid_remote_name,
+    };
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("elycode-key-{}-{name}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn test_key() -> PrivateKey {
+        PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("random key")
+    }
+
+    fn openssh(key: &PrivateKey) -> String {
+        key.to_openssh(LineEnding::LF).expect("openssh").to_string()
+    }
 
     #[test]
-    fn a_generated_key_writes_private_and_public_files() {
-        let dir = std::env::temp_dir().join(format!("elycode-remote-key-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        let path = dir.join("deploy");
-        let key = super::RemoteKey::generate(&path, "deploy".to_string()).expect("key");
-        assert!(path.is_file());
-        assert!(
-            path.with_extension("pub").is_file()
-                || Path::new(&format!("{}.pub", path.display())).is_file()
+    fn stored_unencrypted_key_is_normalized_and_managed() {
+        let dir = temp_dir("plain");
+        let key = test_key();
+        let pem = openssh(&key);
+        let stored =
+            RemoteKey::store_from_text(&dir, "deploy", &pem).expect("store unencrypted key");
+        assert!(stored.managed);
+        assert!(!stored.encrypted);
+        assert_eq!(stored.algorithm, "ssh-ed25519");
+        assert_eq!(
+            stored.fingerprint,
+            key.fingerprint(HashAlg::Sha256).to_string()
         );
-        assert_eq!(key.algorithm, "ssh-ed25519");
-        assert!(!key.encrypted);
-        assert!(key.fingerprint.starts_with("SHA256:"));
+        assert_eq!(stored.path(), dir.join(format!("{}.key", stored.id)));
+        assert!(stored.path().is_file());
+        assert!(!dir.join(format!("{}.key.pub", stored.id)).exists());
+        let file_text = std::fs::read_to_string(stored.path()).expect("stored key");
+        let parsed = PrivateKey::from_openssh(file_text.as_bytes()).expect("stored key parses");
+        assert!(!parsed.is_encrypted());
+        let metadata = serde_json::to_string(&stored).expect("key metadata");
+        assert!(!metadata.contains("BEGIN OPENSSH"));
+        assert!(!metadata.contains("PRIVATE KEY"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&dir).expect("dir").permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                std::fs::metadata(stored.path())
+                    .expect("file")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_openssh_key_is_detected_without_the_word_encrypted() {
+        let dir = temp_dir("encrypted");
+        let key = test_key();
+        let encrypted = key
+            .encrypt(&mut rand::rng(), "test-pass")
+            .expect("encrypt key");
+        let pem = openssh(&encrypted);
+        assert!(!pem.contains("ENCRYPTED"));
+        let stored = RemoteKey::store_from_text(&dir, "encrypted", &pem).expect("store encrypted");
+        assert!(stored.encrypted);
+        assert_eq!(stored.algorithm, "ssh-ed25519");
+        assert_eq!(
+            stored.fingerprint,
+            key.fingerprint(HashAlg::Sha256).to_string()
+        );
+        assert!(
+            stored
+                .cipher
+                .as_deref()
+                .is_some_and(|cipher| cipher != "none")
+        );
+        assert!(stored.kdf_rounds.is_some());
+        let file_text = std::fs::read_to_string(stored.path()).expect("stored key");
+        assert!(matches!(
+            russh::keys::decode_secret_key(&file_text, None),
+            Err(russh::keys::Error::KeyIsEncrypted)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pasted_text_is_normalized_before_storage() {
+        let dir = temp_dir("normalize");
+        let pem = openssh(&test_key());
+        let pasted = format!(
+            "\u{feff}pasted preamble\r\n{}\r\n\r\n",
+            pem.replace('\n', "\r\n")
+        );
+        let stored = RemoteKey::store_from_text(&dir, "normalized", &pasted).expect("store");
+        let file_text = std::fs::read_to_string(stored.path()).expect("key file");
+        assert!(!file_text.contains("preamble"));
+        assert!(!file_text.contains('\r'));
+        assert!(file_text.ends_with('\n'));
+        assert!(PrivateKey::from_openssh(file_text.as_bytes()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_or_unsupported_key_material_is_refused() {
+        let dir = temp_dir("invalid");
+        assert!(RemoteKey::store_from_text(&dir, "", "x").is_err());
+        assert!(RemoteKey::store_from_text(&dir, "key", "").is_err());
+        assert!(RemoteKey::store_from_text(&dir, "key", "hello").is_err());
+        assert!(
+            RemoteKey::store_from_text(
+                &dir,
+                "key",
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n"
+            )
+            .is_err()
+        );
+        assert!(
+            RemoteKey::store_from_text(&dir, "key", &test_key().public_key().to_openssh().unwrap())
+                .is_err()
+        );
+        assert!(!dir.exists() || std::fs::read_dir(&dir).expect("dir").next().is_none());
+    }
+
+    #[test]
+    fn user_name_never_changes_the_stored_path() {
+        let dir = temp_dir("path");
+        let stored = RemoteKey::store_from_text(&dir, "../CON", &openssh(&test_key()))
+            .expect("store path-safe");
+        assert_eq!(stored.path().parent(), Some(dir.as_path()));
+        assert!(
+            stored
+                .path()
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(".key")
+        );
+        assert!(!stored.path().to_string_lossy().contains(".."));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_keys_are_found_by_fingerprint() {
+        let dir = temp_dir("duplicate");
+        let key = test_key();
+        let stored = RemoteKey::store_from_text(&dir, "one", &openssh(&key)).expect("store first");
+        let mut candidate = stored.clone();
+        candidate.id = RemoteKey::new_id();
+        assert!(RemoteKey::find_duplicate(&[stored.clone()], &candidate).is_some());
+        candidate.fingerprint.clear();
+        assert!(RemoteKey::find_duplicate(&[stored], &candidate).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_loader_distinguishes_missing_and_wrong_passphrase() {
+        let key = test_key();
+        let plain = openssh(&key);
+        assert!(decode_key_for_connect(&plain, Some("ignored")).is_ok());
+        let encrypted = key.encrypt(&mut rand::rng(), "test-pass").expect("encrypt");
+        let encrypted_pem = openssh(&encrypted);
+        assert_eq!(
+            decode_key_for_connect(&encrypted_pem, None),
+            Err(KeyLoadError::NeedPassphrase)
+        );
+        assert!(decode_key_for_connect(&encrypted_pem, Some("test-pass")).is_ok());
+        assert_eq!(
+            decode_key_for_connect(&encrypted_pem, Some("wrong")),
+            Err(KeyLoadError::BadPassphrase)
+        );
+        assert_eq!(
+            decode_key_for_connect("not a key", None),
+            Err(KeyLoadError::Invalid)
+        );
+    }
+
+    #[test]
+    fn credentials_debug_never_prints_the_secret() {
+        let credentials = RemoteCredentials {
+            secret: Some("very-secret-value".to_string()),
+        };
+        let debug = format!("{credentials:?}");
+        assert!(!debug.contains("very-secret-value"));
+        assert!(debug.contains("redacted"));
     }
 
     #[test]
@@ -1086,4 +1644,8 @@ mod tests {
         assert!(!valid_remote_name("a/b"));
         assert!(!valid_remote_name(""));
     }
+
+    // 保留 Path 导入以提醒测试中的路径断言都在临时目录内。
+    #[allow(dead_code)]
+    fn _path_marker(_path: &Path) {}
 }

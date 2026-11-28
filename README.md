@@ -2,7 +2,7 @@
 
 ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个主编辑窗口、固定活动栏、资源管理器与 Git 面板、一排标签页、一块代码编辑区，按需打开的设置/语法插件窗口，以及连上服务器后的独立远程工作窗口。它用 **Rust + GPUI** 写成，界面与交互来自 **Ely-GPUI-Components**，窗口质感沿用了 ELYTerminal 的毛玻璃方向，编辑器的光标、折叠、缩进和语法着色沿用 Ely 自家的 `CodeEditor`。
 
-> **状态**：**已在 Windows 10 Pro 19045 x64 上完成真实构建、单元测试与启动冒烟测试**。验证环境：Rust 1.100.0（`x86_64-pc-windows-msvc`）、Visual Studio 2022 Build Tools 17.14.45（MSVC 14.44 / Windows SDK 10.0.26100.0）。`cargo build` 通过，`cargo test` 47 项全部通过；启动冒烟测试成功创建 GPUI 窗口并完成 Direct3D 11.1 设备初始化。SSH/SFTP 通道已用 `test.rebex.net` 实测登录、列目录和打开远程文件。LSP 客户端已实现，但本机未安装 `rust-analyzer` 组件，真实语言服务器的端到端交互尚未实测。`Cargo.lock` 已提交。
+> **状态**：**已在 Windows 10 Pro 19045 x64 上完成真实构建、单元测试与启动冒烟测试**。验证环境：Rust 1.100.0（`x86_64-pc-windows-msvc`）、Visual Studio 2022 Build Tools 17.14.45（MSVC 14.44 / Windows SDK 10.0.26100.0）。`cargo build` 通过，`cargo test` 64 项全部通过；启动冒烟测试成功创建 GPUI 窗口并完成 Direct3D 11.1 设备初始化。SSH/SFTP 通道已用 `test.rebex.net` 实测登录、列目录、打开远程文件、粘贴 OpenSSH 私钥到应用密钥库以及性能面板错误提示；性能监视器的真实 Linux `/proc` 数据需要在实际 Linux 服务器上验收。LSP 客户端已实现，但本机未安装 `rust-analyzer` 组件，真实语言服务器的端到端交互尚未实测。`Cargo.lock` 已提交。
 
 **已验证环境**
 
@@ -15,16 +15,17 @@ ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个主编�
 | Windows SDK | 10.0.26100.0 |
 | GPUI | `gpui-pre = 0.3.12` |
 | Ely 组件库 | rev `3a7f960b457b6c0d155264a97923f1e85062ad03` |
-| 测试 | `cargo test`：47 passed |
+| 测试 | `cargo test`：64 passed |
 | 冒烟测试 | 窗口启动、NVIDIA GTX 1060 / Direct3D 11.1 初始化成功 |
-| SSH / SFTP | `russh 0.63.3` + `russh-sftp 2.4.0`；已实测 `test.rebex.net` 登录、目录读取与远程文件编辑 |
+| SSH / SFTP | `russh 0.63.3` + `russh-sftp 2.4.0`；已实测 `test.rebex.net` 登录、目录读取、远程文件编辑与密钥库表单 |
 | 远程终端 | 调用系统 OpenSSH `ssh`（Windows 10 自带可选组件或 Git 自带） |
+| 性能监视器 | 远程窗口“性能”标签；已测错误/不支持状态，真实 Linux `/proc` 指标尚待用户服务器验收 |
 | LSP | 客户端已实现；`rust-analyzer` 组件尚未安装，未做端到端验证 |
 
 ## 设计来源
 
 - **ELYTerminal**：自定义标题栏 + 客户区绘制的窗口按钮、固定活动栏 + 资源管理器 / 中间编辑区 / 底部状态栏的列布局、Git 面板与文件树 Git 标记、`motion` 的宽度动画参数、半透明面板 + 窗口模糊的“玻璃”方向、左侧分类 + 右侧分组的设置窗口、主题预览卡与自定义主题入口，以及 90ms smoothstep 光标滑动。
-- **FileTerm**（MIT，[St0ff3l/fileterm](https://github.com/St0ff3l/fileterm)）：SSH/SFTP 远程连接的产品形态与交互参考——连接管理器、密钥管理、SFTP 文件列表、远程编辑器与终端并排的工作窗口；ElyCode 用 Rust + GPUI 重新实现，没有嵌入它的 Tauri/React 代码。
+- **FileTerm**（MIT，[St0ff3l/fileterm](https://github.com/St0ff3l/fileterm)）：SSH/SFTP 远程连接与服务器性能监视器的产品形态和交互参考——连接管理器、密钥管理、SFTP 文件列表、远程编辑器、终端/性能面板、CPU/内存/磁盘/网络/进程指标；ElyCode 用 Rust + GPUI 重新实现，没有嵌入它的 Tauri/React 代码。
 - **ElyOffice**：离线优先、无账户、无云服务的本地产品定位；MIT 许可；简洁的工具集合而不是重型 IDE。
 - **Ely-GPUI-Components**：几乎全部界面元素——`CodeEditor`、`EditorTabs`、`QuickOpen`、`CommandPalette`、`StatusBar`、`ResizeBorder`、`Backdrop`、按钮、图标、主题与动效常量。ElyCode 只在这些组件之上补齐文件层、文档模型和窗口编排。
 
@@ -35,7 +36,7 @@ ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个主编�
 - **编辑体验来自 Ely**：行号、括号配对与彩虹括号、缩进参考线、折叠、粘性滚动、多光标（Ely `CodeEditor` 自带），外加缓动滚轮、可见滚动条、90ms smoothstep 光标滑动和一层跟随输入的光标拖尾。
 - **带 Git 与语法插件**：资源管理器顶部 Files / Git 两个标签页，Git 面板支持暂存、提交、丢弃、最近提交与 diff；语法高亮由 JSON 插件提供，官方 45 个、用户可导入。
 - **带一个最小 LSP 客户端**：Rust 文件可接 `rust-analyzer`，显示诊断、补全、悬停文档并支持转到定义；不可用时退回本地单词补全和启发式符号索引。
-- **能连远端服务器**：侧边栏的远程连接管理器保存服务器与密钥记录，密码/私钥登录后打开独立远程窗口；窗口内是 SFTP 文件管理器、与本地共用语法插件的远程编辑器和 SSH 终端。
+- **能连远端服务器**：侧边栏的远程连接管理器保存服务器与密钥记录，密码/私钥登录后打开独立远程窗口；窗口内是 SFTP 文件管理器、与本地共用语法插件的远程编辑器，以及可在“终端 / 性能”之间切换的 SSH dock。
 - **不是完整 IDE**：没有调试器、远程 Git 操作（clone/push/pull）、分支切换界面、Git 图谱或多语言语言服务器管理；目标是把“打开、读、改、存、找、提交”和“连上远端、读改远端文件”做得顺手。
 
 ## 功能
@@ -45,8 +46,9 @@ ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个主编�
 | 资源管理器 | 顶部 Files / Git 标签页；右边缘可横向拖拽调整与编辑器的占比（180–640 px，持久化）；文件树打开 / 展开 / 刷新、文件类型图标、Git 状态标记（M/A/D/U/R/!）、文件夹展开状态保持 |
 | Git | 读取当前文件夹所在仓库、分支与 HEAD、暂存/未暂存/未跟踪/冲突分组、暂存/取消暂存/丢弃、提交/修正提交、最近提交、差异查看器 |
 | 远程连接 | 活动栏第二个板块；连接 / 密钥两个标签页；新建、编辑、删除服务器记录；密码或私钥认证；保存前可测试登录；保存的每条连接旁也可直接测试 |
-| SSH 密钥 | 生成 Ed25519 私钥与 `.pub`（Unix 上权限 0600）、导入已有 OpenSSH/PEM 私钥；只保存名称、路径、算法、指纹和是否加密，不保存私钥正文或口令 |
-| 远程窗口 | 独立 GPUI 窗口：左侧 SFTP 文件列表与远端目录面包屑，右侧远程编辑器标签页，底部 SSH 终端；语法高亮直接复用本地 JSON 语法插件注册表 |
+| SSH 密钥 | 新建密钥时输入名称并粘贴 `-----BEGIN OPENSSH PRIVATE KEY-----` 内容；自动保存到本机密钥库（Windows 为 `%LOCALAPPDATA%\ElyCode\keys`），不要求选择目录；只保存元数据，不保存口令 |
+| 远程窗口 | 独立 GPUI 窗口：左侧 SFTP 文件列表与远端目录面包屑，右侧远程编辑器标签页，底部 240 px 的“终端 / 性能”dock；语法高亮直接复用本地 JSON 语法插件注册表 |
+| 性能监视器 | 远程窗口“性能”标签：CPU、内存、交换、磁盘、负载、运行时长、网络历史与进程前 4 名；可切换 1/5/15/30/60 秒采样、停止/启动和失败重试；完整指标依赖 Linux `/proc` |
 | SFTP | 列目录、打开文本文件、保存、新建文件夹、重命名、递归删除（符号链接只删链接本身）、上传、下载；文件行右键菜单；工具栏上传和系统文件拖入上传 |
 | 文件管理 | 文件/文件夹右键菜单：打开、新建文件/文件夹、重命名、删除到系统回收站、复制路径/相对路径、在文件管理器中显示 |
 | 语法插件 | JSON 插件、45 个官方插件（作者：未央 Pro.）、用户插件导入/删除、独立插件窗口（用户/官方标签页）、动态作用于已打开文件 |
@@ -71,7 +73,8 @@ ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个主编�
 - Rust 最低版本：**1.98**（Ely 组件库的 MSRV；用 `rustup` 安装稳定版即可）
 - Git 管理：调用系统 `git`（PATH 上需要可用的 git），不链接 libgit2，也不需要额外的 Git 开发库。
 - SSH / SFTP：`russh`（关闭默认的 aws-lc-rs，改用 `ring`，避免 Windows 上额外的 NASM 构建依赖）与 `russh-sftp`，纯 Rust，不链接 libssh2；后台 Tokio 线程与 `async-channel`。
-- 远程终端：调用系统 OpenSSH `ssh`。Windows 10 可在“设置 → 应用 → 可选功能”安装 OpenSSH 客户端（通常在 `C:\Windows\System32\OpenSSH\ssh.exe`），或使用 Git for Windows 自带的 `ssh.exe`；macOS / Linux 一般已自带。
+- 密钥库：新建的私钥写在应用自己的目录里；Windows 使用 `%LOCALAPPDATA%\ElyCode\keys`，macOS/Linux 使用配置目录下的 `ElyCode/keys`。ElyCode 不再直接依赖 `rand`，只有测试用 dev-dependency 生成临时密钥；`russh` 自身仍会间接使用 `rand`。
+- 远程终端：调用系统 OpenSSH `ssh`。Windows 10 可在“设置 → 应用 → 可选功能”安装 OpenSSH 客户端（通常在 `C:\Windows\System32\OpenSSH\ssh.exe`），或使用 Git for Windows 自带的 `ssh.exe`；macOS / Linux 一般已自带。性能监视器本身走 russh 的 exec 通道，不需要系统 `ssh`。
 - 平台：Windows 10/11（主要开发目标）、macOS 11+、Linux x86_64
 
 ## 构建与运行
@@ -171,7 +174,7 @@ set RUST_LOG=elycode=debug,ely_gpui_component=info
 ### 5. 测试与检查
 
 ```bash
-cargo test          # 纯逻辑测试：文件读取、搜索、符号、Git、语法插件、主题、设置与远程路径/密钥（当前 47 项）
+cargo test          # 纯逻辑测试：文件读取、搜索、符号、Git、语法插件、主题、设置、密钥库与性能采集解析（当前 64 项）
 cargo fmt --check   # 格式
 cargo clippy --all-targets
 ```
@@ -244,21 +247,25 @@ cargo clippy --all-targets
 活动栏第二个板块是“远程连接”。选中后，资源管理器区域变成连接管理器，顶部有 **连接 / 密钥** 两个标签页：
 
 - **连接**：列出已保存的服务器记录；每条显示名称、`用户@主机` 和认证方式。行尾有测试、编辑、删除按钮。点击行本身会连接服务器；密码连接先弹出密码框，加密私钥先弹出口令框，然后打开一个独立的远程窗口。顶部的“新建连接”打开表单：名称、服务器、用户名、端口、认证方式、私钥、远端初始目录。表单内的“测试连接”可以临时输入密码或口令来验证 SSH 登录，不要求先保存；测试用的密码/口令只留在输入框对应的内存状态里，关闭表单即丢弃。
-- **密钥**：生成或导入 SSH 私钥。生成使用 Ed25519，同时写出私钥和 `.pub` 公钥；Unix 上私钥权限设为 0600，Windows 依赖当前用户目录的默认 ACL。导入支持 russh 能解码的 OpenSSH / PEM 私钥；PuTTY `.ppk` 不支持。加密私钥在导入时只记录路径与“需要口令”，不读取正文。密钥页只保存元数据（名称、路径、算法、SHA256 指纹、是否加密、时间），不复制私钥正文；被连接引用的密钥不能删除记录，删除记录也不会删除磁盘上的私钥文件。
+- **密钥**：点击“新建密钥”后输入密钥名称，并粘贴完整的 `-----BEGIN OPENSSH PRIVATE KEY-----` 私钥内容。ElyCode 会校验格式、去掉 BOM/CRLF 前导垃圾并规范化，然后自动保存到应用自己的密钥库；不需要用户选择目录，也不会生成 `.pub` 文件。Windows 路径为 `%LOCALAPPDATA%\ElyCode\keys`，Unix 上目录权限尝试设为 0700、文件 0600。支持未加密和带口令的 OpenSSH 私钥；PKCS#1/PKCS#8、PuTTY PPK、证书和公钥会被拒绝并给出转换提示。设置文件只保存名称、路径、算法、SHA256 指纹、是否加密、cipher、KDF 轮数与创建时间，不保存私钥正文或口令。被连接引用的密钥不能删除；由 ElyCode 管理的密钥在删除前会确认，并在确认后同时删除密钥库文件。
+- **密钥表单与连接表单**：从连接表单点击“新建密钥…”会暂存当前连接草稿；保存密钥后自动回到连接表单并选中新密钥，取消则原样恢复连接名称、服务器、端口等字段。
 
 远程窗口沿用 FileTerm 的布局方向：
 
 - **左侧 SFTP 文件管理器**：工具栏提供上一级、刷新、上传、新建文件夹；面包屑可点击跳转。文件行点击目录进入、点击文本文件在右侧编辑器打开；右键菜单包含打开、下载（文件）、新建文件夹、重命名、删除。删除目录会递归删除内容，但符号链接只删除链接本身，不会沿链接删除目标。支持把系统文件直接拖进 SFTP 列表上传到当前目录；上传结束后静默刷新列表。
 - **远程编辑器**：每个远程文件一个标签页，未保存时显示圆点，关闭前确认。编辑器复用本地 `CodeEditor`，并按远程路径调用同一个 `syntax_plugins` 注册表，因此本地 `.rs`、`.py`、`.ts` 等文件的语法规则与远程文件完全一致；`Ctrl/Cmd+S` 保存回远端。只打开 UTF-8 文本，超过 8 MB 或含二进制内容会被拒绝。
-- **SSH 终端**：底部 240 px 的终端直接启动系统 OpenSSH `ssh`，使用同一主机、端口、用户名和可选私钥；连接参数包含 `ConnectTimeout=20`、`ServerAliveInterval=30`、`StrictHostKeyChecking=accept-new`。窗口打开时终端先获得焦点。
+- **底部 dock**：240 px 的 dock 有“终端 / 性能”两个标签，默认终端。终端直接启动系统 OpenSSH `ssh`，使用同一主机、端口、用户名和可选私钥；连接参数包含 `ConnectTimeout=20`、`ServerAliveInterval=30`、`StrictHostKeyChecking=accept-new`。窗口打开时终端先获得焦点。
+- **性能监视器**：首次点击“性能”标签才启动采集，之后即使切回终端也继续采样以保留网络历史。面板按 FileTerm 侧栏的语义展示 CPU、内存、交换、磁盘、运行时长、1/5/15 分钟负载、网络发送/接收速率与历史曲线，以及按内存/CPU/命令排序的前 4 个进程；支持 1/5/15/30/60 秒采样间隔、停止前确认、失败重试和“SSH 已断开”状态。完整指标通过一次只读 SSH exec 读取 Linux `/proc`、`df` 和 `ps`；非 Linux 或缺少 `/proc` 时显示不支持/部分指标，不影响 SFTP 和终端。监视器复用 SFTP 所在的 SSH 连接：采集执行期间 SFTP 请求会短暂等待，大文件传输时监控样本会延后但不会把排队时间误计为采集失败。
 
 安全与认证：
 
-- 密码和私钥口令**不写入设置文件**，也不写入日志；它们只在 GPUI 内存中的一次连接/测试期间存在。ElyCode 目前没有接系统钥匙串。
+- 密码和私钥口令**不写入设置文件**，也不写入日志；它们只在 GPUI 内存中的一次连接/测试期间存在。ElyCode 目前没有接系统钥匙串。私钥正文只写入应用密钥库文件，不写进 `settings.json`。
+- 新建密钥表单只接受 OpenSSH 私钥；加密 OpenSSH 私钥通过 `PrivateKey::is_encrypted()`/`KeyIsEncrypted` 判断；连接时若已有口令，会先按口令解析，避免旧式加密 PEM 被误判，未提供口令且确实加密时才要求输入。PKCS#8/PKCS#1 私钥不会落盘。
 - 主机密钥使用 `~/.ssh/known_hosts`（Windows 优先 `HOME`，其次 `USERPROFILE`）：未知主机按 accept-new 记录，已记录但发生变化的主机密钥会被拒绝。
 - SFTP 通道使用 russh/russh-sftp，远程终端使用系统 `ssh`，两者是独立的 SSH 连接。因此密码或加密私钥口令可能被输入两次：一次给 SFTP，一次由终端里的 `ssh` 再询问。终端也不会自动进入连接的“远端初始目录”，它会落在服务器的登录 Home。
+- 性能监视器的采集命令是固定脚本，不拼接用户输入；进程名会去除控制字符并截断。监控错误只显示中文提示，不会把远端 stderr 原样展示或写入日志。
 
-这块功能目前是可用 MVP，而不是完整 FileTerm 对等实现：没有跳板机/代理、SSH Agent、MFA、端口转发、断线重连、传输进度/断点续传/校验和；上传下载以整文件读入内存，目录不能递归上传/下载，也不支持从远端列表拖到本地。远程窗口关闭时不会逐页询问未保存文档（关闭单个标签页会询问）。远端目录没有文件系统 watcher，操作后和手动刷新时才重新读取。
+这块功能目前是可用 MVP，而不是完整 FileTerm 对等实现：没有跳板机/代理、SSH Agent、MFA、端口转发、断线重连、传输进度/断点续传/校验和；上传下载以整文件读入内存，目录不能递归上传/下载，也不支持从远端列表拖到本地。监控没有 GPU、温度、每网卡/所有挂载点、网络连接列表或持久化历史；性能数据只在当前窗口内保存 600 个网络点。远程窗口关闭时不会逐页询问未保存文档（关闭单个标签页会询问）。远端目录没有文件系统 watcher，操作后和手动刷新时才重新读取。
 
 ## 启动与退出
 
@@ -328,10 +335,13 @@ cargo clippy --all-targets
     {
       "id": "key-example",
       "name": "deploy",
-      "path": "C:\\Users\\Administrator\\.ssh\\id_ed25519",
+      "path": "C:\\Users\\Administrator\\AppData\\Local\\ElyCode\\keys\\key-example.key",
       "algorithm": "ssh-ed25519",
       "fingerprint": "SHA256:…",
       "encrypted": false,
+      "cipher": null,
+      "kdf_rounds": null,
+      "managed": true,
       "created_at": 0
     }
   ],
@@ -372,8 +382,9 @@ src/
   search.rs    工作区文件内容搜索
   symbols.rs   启发式符号提取与工作区符号索引
   lsp.rs       最小 LSP 客户端：stdio JSON-RPC、文档同步与 UTF-16 位置换算
-  remote.rs    SSH/SFTP 模型、密钥生成/导入、russh 后台 worker 与 POSIX 路径工具
-  remote_window.rs  独立远程窗口：SFTP 文件管理器、远程代码编辑器、系统 ssh 终端
+  remote.rs    SSH/SFTP 模型、本机密钥库、russh 后台 worker、监控 exec 与 POSIX 路径工具
+  remote_window.rs  独立远程窗口：SFTP 文件管理器、远程编辑器、终端/性能 dock
+  monitor.rs   服务器性能采集命令、/proc 解析、差分状态机、格式化与阈值模型
 assets/themes/ ELYTerminal 的主题色文件（MIT，见 LICENSE）
 assets/syntax/official.json  45 个官方语法插件（作者：未央 Pro.）
 docs/syntax-plugins.md       用户语法插件格式与导入说明
@@ -396,8 +407,9 @@ docs/syntax-plugins.md       用户语法插件格式与导入说明
 - 远程密码/口令只驻留内存，没有系统钥匙串；主机密钥采用 accept-new 写入 `known_hosts`，没有首次连接的指纹确认界面。`known_hosts` 不可写时只记录日志并接受当前主机，适合个人开发环境而不是高安全审计场景。
 - SFTP 上传/下载以整文件读入内存，没有进度、断点续传、校验和、并发队列或速度限制；目录不能递归上传/下载，也不能从远端列表拖到系统文件管理器。删除目录会递归执行，符号链接只删链接本身。
 - 远程编辑器只支持 UTF-8 文本和 8 MB 以内的文件；二进制/大文件会被拒绝。远程窗口关闭不会检查所有未保存文档，关闭单个标签页时会检查。
-- SSH 私钥在 Windows 上没有像 Unix `chmod 0600` 那样收紧 ACL；请把私钥放在当前用户目录等受限位置。密钥导入不支持 PuTTY `.ppk`。
-- 连接测试只验证 SSH 登录和 SFTP 子系统，不验证远端初始目录是否可读、权限是否足够或写入是否成功。
+- SSH 私钥在 Windows 上没有像 Unix `chmod 0600` 那样收紧 ACL；请确保 `%LOCALAPPDATA%` 用户目录没有被放宽。新建密钥只接受 OpenSSH 格式，不支持 PKCS#8/PKCS#1/PuTTY PPK；旧设置里指向外部文件的密钥记录仍然可以连接，但不会被自动迁移。`managed=true` 的密钥删除记录时会删除密钥库文件，旧记录只删除记录。
+- 性能监视器完整指标需要 Linux `/proc`；macOS/BSD 只能显示 `df`/`ps` 等部分指标，Windows SSH 服务器会显示不支持。没有 GPU、温度、每个网卡/文件系统、网络连接列表、历史落盘或 SSH 自动重连；监控 exec 与 SFTP 共用 worker，采集期间 SFTP 可能延迟。
+- 连接测试只验证 SSH 登录和 SFTP 子系统，不验证远端初始目录是否可读、权限是否足够或写入是否成功；性能测试也不验证服务器是否支持 exec。
 - Git 差异查看器使用 Ely 自带语言识别着色，不使用用户语法插件。
 - 语法插件只支持行注释和词法关键字；不支持块注释、正则、嵌套语法或语义高亮。用户插件通过系统文件选择器导入，冲突的扩展名/文件名会被拒绝。
 - 文件内替换按字面文本写入，不展开正则捕获组；工作区搜索默认不区分大小写，结果最多 500 条 / 4000 个文件。

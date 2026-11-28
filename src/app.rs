@@ -143,6 +143,8 @@ enum Overlay {
     Hover,
     Prompt(Prompt),
     RemoteForm(RemoteFormUi),
+    RemoteKeyForm(RemoteKeyFormUi),
+    RemoteKeyDelete(RemoteKey),
     RemoteSecret(RemoteSecretUi),
     CloseTab(usize),
     TreeMenu(TreeMenuUi),
@@ -280,6 +282,8 @@ enum OverlayKind {
     Hover,
     GoToLine,
     RemoteForm,
+    RemoteKeyForm,
+    RemoteKeyDelete,
     RemoteSecret,
     NewFile,
     NewFolder,
@@ -353,6 +357,15 @@ struct RemoteSecretUi {
 }
 
 /// 新建/编辑远程连接的表单。
+/// 用户粘贴 OpenSSH 私钥并命名的新建密钥表单。
+struct RemoteKeyFormUi {
+    name: Entity<TextInput>,
+    secret: Entity<TextInput>,
+    error: Option<SharedString>,
+    /// 从连接表单进入时暂存原表单，保存/取消后恢复。
+    return_to: Option<Box<RemoteFormUi>>,
+}
+
 struct RemoteFormUi {
     editing_id: Option<String>,
     name: Entity<TextInput>,
@@ -4744,6 +4757,8 @@ impl ElyCodeApp {
                 PromptKind::Rename { .. } => OverlayKind::Rename,
             }),
             Overlay::RemoteForm(_) => Some(OverlayKind::RemoteForm),
+            Overlay::RemoteKeyForm(_) => Some(OverlayKind::RemoteKeyForm),
+            Overlay::RemoteKeyDelete(_) => Some(OverlayKind::RemoteKeyDelete),
             Overlay::RemoteSecret(_) => Some(OverlayKind::RemoteSecret),
             Overlay::TreeMenu(_) => Some(OverlayKind::TreeMenu),
             Overlay::DeletePath(_) => Some(OverlayKind::DeletePath),
@@ -4754,6 +4769,24 @@ impl ElyCodeApp {
     }
 
     fn dismiss_overlay(&mut self, cx: &mut Context<Self>) {
+        if matches!(&self.overlay, Overlay::RemoteKeyForm(_)) {
+            self.close_remote_key_form(cx);
+            return;
+        }
+        // 敏感输入在丢弃 Entity 前先清空，减少撤销历史残留。
+        match &mut self.overlay {
+            Overlay::RemoteSecret(secret) => {
+                secret.input.update(cx, |input, cx| {
+                    input.set_text(String::new(), cx);
+                });
+            }
+            Overlay::RemoteForm(form) => {
+                form.test_secret.update(cx, |input, cx| {
+                    input.set_text(String::new(), cx);
+                });
+            }
+            _ => {}
+        }
         let belongs_to_main =
             self.overlay_window.is_none() || self.overlay_window == Some(self.main_window);
         self.overlay = Overlay::None;
@@ -5328,32 +5361,16 @@ impl ElyCodeApp {
                 )
             }
             RemoteManagerTab::Keys => {
-                let generate = {
-                    let this = this.clone();
-                    Button::new("remote-key-generate", "生成密钥")
+                let this = this.clone();
+                Some(
+                    Button::new("remote-key-new", "新建密钥")
                         .size(ControlSize::Sm)
                         .variant(ButtonVariant::Primary)
                         .on_click(move |_, window, cx| {
                             let _ = this.update(cx, |this, cx| {
-                                this.generate_remote_key(false, window, cx);
+                                this.open_remote_key_form(false, window, cx);
                             });
                         })
-                };
-                let import = {
-                    let this = this.clone();
-                    Button::new("remote-key-import", "导入密钥")
-                        .size(ControlSize::Sm)
-                        .variant(ButtonVariant::Secondary)
-                        .on_click(move |_, _, cx| {
-                            let _ = this.update(cx, |this, cx| this.import_remote_key(cx));
-                        })
-                };
-                Some(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(generate)
-                        .child(import)
                         .into_any_element(),
                 )
             }
@@ -5573,6 +5590,7 @@ impl ElyCodeApp {
         let text_sm = cx.theme().text_size(TextSize::Sm);
         let radius = cx.theme().radius(Radius::Md);
         if self.settings.remote_keys.is_empty() {
+            let this = cx.entity();
             return div()
                 .flex_1()
                 .min_h_0()
@@ -5593,6 +5611,22 @@ impl ElyCodeApp {
                         .text_color(colors.fg_muted)
                         .child("还没有 SSH 私钥"),
                 )
+                .child(
+                    div()
+                        .text_size(text_xs)
+                        .text_color(colors.fg_subtle)
+                        .child("粘贴 OpenSSH 私钥后保存到本机密钥库。"),
+                )
+                .child(
+                    Button::new("remote-key-empty-new", "新建密钥")
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Primary)
+                        .on_click(move |_, window, cx| {
+                            let _ = this.update(cx, |this, cx| {
+                                this.open_remote_key_form(false, window, cx);
+                            });
+                        }),
+                )
                 .into_any_element();
         }
         let this = cx.entity();
@@ -5600,16 +5634,26 @@ impl ElyCodeApp {
         for key in &self.settings.remote_keys {
             let remove_id = key.id.clone();
             let remove_this = this.clone();
-            let algorithm = if key.encrypted {
-                "需要口令"
+            let algorithm = if key.algorithm.is_empty() {
+                "未知算法"
             } else {
                 &key.algorithm
             };
-            let detail = if key.fingerprint.is_empty() {
-                algorithm.to_string()
-            } else {
-                format!("{algorithm} · {}", key.fingerprint)
-            };
+            let mut detail = algorithm.to_string();
+            if key.encrypted {
+                detail.push_str(" · 需要口令");
+                if let Some(cipher) = &key.cipher {
+                    detail.push_str(" · ");
+                    detail.push_str(cipher);
+                }
+            }
+            if !key.fingerprint.is_empty() {
+                detail.push_str(" · ");
+                detail.push_str(&key.fingerprint);
+            }
+            if key.managed {
+                detail.push_str(" · 本机密钥库");
+            }
             rows.push(
                 div()
                     .id(SharedString::from(format!("remote-key-{}", key.id)))
@@ -5657,7 +5701,7 @@ impl ElyCodeApp {
                         )
                         .size(ControlSize::Sm)
                         .variant(ButtonVariant::Ghost)
-                        .tooltip("删除密钥记录")
+                        .tooltip("删除密钥")
                         .on_click(move |_, _, cx| {
                             let _ = remove_this.update(cx, |this, cx| {
                                 this.delete_remote_key(&remove_id, cx);
@@ -5736,6 +5780,135 @@ impl ElyCodeApp {
         cx.notify();
     }
 
+    fn remote_key_form_overlay(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Overlay::RemoteKeyForm(form) = &self.overlay else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let name = form.name.clone();
+        let secret = form.secret.clone();
+        let error = form.error.clone();
+        let this = cx.entity();
+        let cancel = {
+            let this = this.clone();
+            Button::new("remote-key-form-cancel", "取消")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.close_remote_key_form(cx));
+                })
+        };
+        let save = {
+            let this = this.clone();
+            Button::new("remote-key-form-save", "保存密钥")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Primary)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.save_remote_key_form(cx));
+                })
+        };
+        let error_box = error.map(|message| {
+            div()
+                .rounded(theme.radius(Radius::Md))
+                .bg(colors.danger_subtle)
+                .px_3()
+                .py_2()
+                .text_size(text_xs)
+                .text_color(colors.danger)
+                .child(message)
+        });
+        let card = div()
+            .id("remote-key-form-card")
+            .w(px(620.0))
+            .max_h(px(500.0))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_5()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .text_color(colors.fg)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Lg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("新建 SSH 密钥"),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_subtle)
+                    .child("私钥只保存在本机密钥库，不会写入设置文件；连接时才会读取。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_muted)
+                            .child("密钥名称"),
+                    )
+                    .child(div().w_full().child(Input::new(&name))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(text_xs)
+                            .text_color(colors.fg_muted)
+                            .child("私钥内容"),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .font_family(theme.mono_family.clone())
+                            .child(Input::new(&secret)),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_subtle)
+                    .child("仅接受 -----BEGIN OPENSSH PRIVATE KEY----- 格式；可带口令。"),
+            )
+            .children(error_box)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1()
+                    .pt_1()
+                    .child(cancel)
+                    .child(save),
+            );
+        let dismiss = cx.entity();
+        Backdrop::new("remote-key-form-scrim")
+            .on_dismiss(move |_, cx| {
+                let _ = dismiss.update(cx, |this, cx| this.close_remote_key_form(cx));
+            })
+            .child(card)
+            .into_any_element()
+    }
+
     fn remote_form_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Overlay::RemoteForm(form) = &self.overlay else {
             return div().into_any_element();
@@ -5795,7 +5968,7 @@ impl ElyCodeApp {
                 };
                 if auth == RemoteAuthChoice::Key && first_key.is_none() {
                     let _ = this.update(cx, |this, cx| {
-                        this.set_notice("请先在密钥页生成或导入一把私钥", true, cx);
+                        this.set_notice("请先在密钥页新建密钥", true, cx);
                     });
                 }
                 let _ = this.update(cx, |this, cx| {
@@ -5837,7 +6010,7 @@ impl ElyCodeApp {
                 .variant(ButtonVariant::Ghost)
                 .on_click(move |_, window, cx| {
                     let _ = this.update(cx, |this, cx| {
-                        this.generate_remote_key(true, window, cx);
+                        this.open_remote_key_form(true, window, cx);
                     });
                 })
         };
@@ -6243,87 +6416,151 @@ impl ElyCodeApp {
         })
     }
 
-    fn generate_remote_key(
+    /// 打开新建密钥表单；从连接表单进入时暂存原表单。
+    fn open_remote_key_form(
         &mut self,
-        select_for_form: bool,
-        _window: &mut Window,
+        from_connection_form: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let directory = self.start_directory();
-        let receiver = cx.prompt_for_new_path(&directory, Some("id_ed25519"));
-        cx.spawn(async move |this, cx| match receiver.await {
-            Ok(Ok(Some(path))) => {
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "SSH 私钥".to_string());
-                let result = RemoteKey::generate(&path, name);
-                let _ = this.update(cx, |this, cx| match result {
-                    Ok(key) => {
-                        if this
-                            .settings
-                            .remote_keys
-                            .iter()
-                            .any(|item| item.path == key.path)
-                        {
-                            this.set_notice("这个私钥已经导入", true, cx);
-                            return;
-                        }
-                        this.settings.remote_keys.push(key.clone());
-                        if select_for_form && let Overlay::RemoteForm(form) = &mut this.overlay {
-                            form.auth = RemoteAuthChoice::Key;
-                            form.key_id = Some(key.id.clone());
-                            form.test_result = None;
-                        }
-                        this.persist();
-                        this.set_notice(format!("已生成密钥 {}", key.name), false, cx);
-                        cx.notify();
-                    }
-                    Err(error) => this.set_notice(error, true, cx),
-                });
+        let mut return_to = None;
+        if from_connection_form {
+            if matches!(&self.overlay, Overlay::RemoteForm(_))
+                && let Overlay::RemoteForm(mut form) =
+                    std::mem::replace(&mut self.overlay, Overlay::None)
+            {
+                // 暂存期间原表单不在前台，结束进行中的测试，避免恢复后卡在“测试中…”。
+                form.testing = false;
+                return_to = Some(Box::new(form));
             }
-            Ok(Err(error)) => {
-                let _ = this.update(cx, |this, cx| {
-                    this.set_notice(format!("无法打开保存对话框：{error}"), true, cx);
-                });
-            }
-            _ => {}
-        })
-        .detach();
+        } else {
+            self.overlay = Overlay::None;
+        }
+        let name = Self::text_field(window, cx, String::new(), "例如：生产服务器");
+        let secret = Self::multiline_field(
+            window,
+            cx,
+            String::new(),
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+        );
+        self.overlay = Overlay::RemoteKeyForm(RemoteKeyFormUi {
+            name: name.clone(),
+            secret,
+            error: None,
+            return_to,
+        });
+        self.overlay_window = Some(window.window_handle());
+        self.pending_focus = false;
+        window.focus(&name.read(cx).focus_handle(cx), cx);
+        cx.notify();
     }
 
-    fn import_remote_key(&mut self, cx: &mut Context<Self>) {
-        self.pick_path(
-            cx,
-            true,
-            false,
-            "导入 SSH 私钥",
-            "文件选择器",
-            |this, path, cx| {
-                let name = path
-                    .file_stem()
-                    .map(|name| name.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "SSH 私钥".to_string());
-                match RemoteKey::import(&path, name) {
-                    Ok(key) => {
-                        if this
-                            .settings
-                            .remote_keys
-                            .iter()
-                            .any(|item| item.path == key.path)
-                        {
-                            this.set_notice("这个私钥已经导入", true, cx);
-                            return;
-                        }
-                        this.settings.remote_keys.push(key.clone());
-                        this.persist();
-                        this.set_notice(format!("已导入密钥 {}", key.name), false, cx);
-                        cx.notify();
-                    }
-                    Err(error) => this.set_notice(error, true, cx),
-                }
-            },
-        );
+    /// 关闭新建密钥表单并按来源恢复连接表单；敏感文本清空后随 Entity 一起丢弃。
+    fn close_remote_key_form(&mut self, cx: &mut Context<Self>) {
+        let Overlay::RemoteKeyForm(form) = std::mem::replace(&mut self.overlay, Overlay::None)
+        else {
+            return;
+        };
+        form.secret
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        if let Some(previous) = form.return_to {
+            self.overlay = Overlay::RemoteForm(*previous);
+            self.pending_focus = false;
+        } else {
+            self.overlay_window = None;
+            self.pending_focus = true;
+        }
+        cx.notify();
+    }
+
+    fn set_remote_key_error(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        if let Overlay::RemoteKeyForm(form) = &mut self.overlay {
+            form.error = Some(message.into());
+        }
+        cx.notify();
+    }
+
+    fn save_remote_key_form(&mut self, cx: &mut Context<Self>) {
+        let Overlay::RemoteKeyForm(form) = &self.overlay else {
+            return;
+        };
+        let raw_name = form.name.read(cx).text().to_string();
+        let secret = form.secret.read(cx).text().to_string();
+        let name = match RemoteKey::validate_name(&raw_name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.set_remote_key_error(error, cx);
+                return;
+            }
+        };
+        if self
+            .settings
+            .remote_keys
+            .iter()
+            .any(|key| key.name.eq_ignore_ascii_case(&name))
+        {
+            self.set_remote_key_error("已存在同名密钥", cx);
+            return;
+        }
+        let directory = match settings::ensure_keys_dir() {
+            Ok(directory) => directory,
+            Err(error) => {
+                self.set_remote_key_error(error, cx);
+                return;
+            }
+        };
+        let key = match RemoteKey::store_from_text(&directory, &name, &secret) {
+            Ok(key) => key,
+            Err(error) => {
+                self.set_remote_key_error(error, cx);
+                return;
+            }
+        };
+        if let Some(existing) = RemoteKey::find_duplicate(&self.settings.remote_keys, &key) {
+            let _ = std::fs::remove_file(key.path());
+            self.set_remote_key_error(format!("这把私钥已存在：{}", existing.name), cx);
+            return;
+        }
+
+        self.settings.remote_keys.push(key.clone());
+        self.persist();
+        let Overlay::RemoteKeyForm(form) = std::mem::replace(&mut self.overlay, Overlay::None)
+        else {
+            return;
+        };
+        form.secret
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        let restored_form = form.return_to.is_some();
+        if let Some(mut previous) = form.return_to {
+            previous.auth = RemoteAuthChoice::Key;
+            previous.key_id = Some(key.id.clone());
+            previous.test_result = Some((format!("已创建密钥：{}", key.name), false));
+            self.overlay = Overlay::RemoteForm(*previous);
+            self.pending_focus = false;
+        } else {
+            self.remote_tab = RemoteManagerTab::Keys;
+            self.overlay_window = None;
+            self.pending_focus = true;
+        }
+        if !restored_form {
+            self.set_notice(format!("已保存密钥 {}", key.name), false, cx);
+        }
+        cx.notify();
+    }
+
+    fn multiline_field(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        value: String,
+        placeholder: &'static str,
+    ) -> Entity<TextInput> {
+        cx.new(|cx| {
+            let mut input = TextInput::new(window, cx)
+                .multi_line(8, 12)
+                .placeholder(placeholder);
+            input.set_text(value, cx);
+            input
+        })
     }
 
     fn delete_remote_connection(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -6345,10 +6582,154 @@ impl ElyCodeApp {
             self.set_notice("这个密钥仍被连接引用，不能删除", true, cx);
             return;
         }
-        self.settings.remote_keys.retain(|key| key.id != id);
-        self.persist();
-        self.set_notice("已删除密钥记录", false, cx);
+        let Some(key) = self
+            .settings
+            .remote_keys
+            .iter()
+            .find(|key| key.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        self.overlay = Overlay::RemoteKeyDelete(key);
+        self.overlay_window = Some(self.main_window);
+        self.pending_focus = false;
         cx.notify();
+    }
+
+    fn confirm_delete_remote_key(&mut self, key: RemoteKey, cx: &mut Context<Self>) {
+        if self
+            .settings
+            .remote_connections
+            .iter()
+            .any(|connection| connection.auth.key_id() == Some(&key.id))
+        {
+            self.overlay = Overlay::None;
+            self.overlay_window = None;
+            self.pending_focus = true;
+            self.set_notice("这个密钥仍被连接引用，不能删除", true, cx);
+            return;
+        }
+        let file = managed_key_file(&key);
+        if let Some(path) = &file
+            && let Err(error) = std::fs::remove_file(path)
+        {
+            self.overlay = Overlay::None;
+            self.overlay_window = None;
+            self.pending_focus = true;
+            self.set_notice(
+                format!("无法删除私钥文件 {}：{error}", path.display()),
+                true,
+                cx,
+            );
+            return;
+        }
+        self.settings.remote_keys.retain(|item| item.id != key.id);
+        self.persist();
+        self.overlay = Overlay::None;
+        self.overlay_window = None;
+        self.pending_focus = true;
+        let message = if file.is_some() {
+            "已删除密钥和私钥文件"
+        } else if key.managed {
+            "已删除密钥记录，密钥库文件不存在或未删除"
+        } else {
+            "已删除密钥记录，磁盘文件仍保留"
+        };
+        self.set_notice(message, false, cx);
+        cx.notify();
+    }
+
+    fn remote_key_delete_overlay(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Overlay::RemoteKeyDelete(key) = &self.overlay else {
+            return div().into_any_element();
+        };
+        let key = key.clone();
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let shadow = theme.elevation(Elevation::Modal);
+        let radius = theme.radius(Radius::Xl);
+        let text_xs = theme.text_size(TextSize::Xs);
+        let text_sm = theme.text_size(TextSize::Sm);
+        let deletes_file = managed_key_file(&key).is_some();
+        let this = cx.entity();
+        let cancel = {
+            let this = this.clone();
+            Button::new("remote-key-delete-cancel", "取消")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Ghost)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.dismiss_overlay(cx));
+                })
+        };
+        let delete = {
+            let this = this.clone();
+            let key = key.clone();
+            Button::new("remote-key-delete-confirm", "删除密钥")
+                .size(ControlSize::Sm)
+                .variant(ButtonVariant::Danger)
+                .on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.confirm_delete_remote_key(key.clone(), cx);
+                    });
+                })
+        };
+        let message = if deletes_file {
+            "将删除密钥记录，并永久删除本机密钥库中的私钥文件。此操作无法撤销。"
+        } else if key.managed {
+            "将删除密钥记录；密钥库文件当前不存在或不可访问，不会删除其他磁盘文件。"
+        } else {
+            "将只删除密钥记录，磁盘上的私钥文件会保留。"
+        };
+        let card = div()
+            .w(px(500.0))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded(radius)
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(shadow)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .text_size(text_sm)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("删除密钥？"),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(colors.fg_muted)
+                    .child(key.name.clone()),
+            )
+            .child(
+                div()
+                    .text_size(text_xs)
+                    .text_color(if deletes_file {
+                        colors.danger
+                    } else {
+                        colors.fg_muted
+                    })
+                    .child(message),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1()
+                    .child(cancel)
+                    .child(delete),
+            );
+        let dismiss = cx.entity();
+        Backdrop::new("remote-key-delete-scrim")
+            .on_dismiss(move |_, cx| {
+                let _ = dismiss.update(cx, |this, cx| this.dismiss_overlay(cx));
+            })
+            .child(card)
+            .into_any_element()
     }
 
     fn connect_remote(
@@ -7473,6 +7854,8 @@ impl ElyCodeApp {
             | OverlayKind::NewFolder
             | OverlayKind::Rename => self.prompt_overlay(cx),
             OverlayKind::RemoteForm => self.remote_form_overlay(window, cx),
+            OverlayKind::RemoteKeyForm => self.remote_key_form_overlay(window, cx),
+            OverlayKind::RemoteKeyDelete => self.remote_key_delete_overlay(cx),
             OverlayKind::RemoteSecret => self.remote_secret_overlay(window, cx),
             OverlayKind::TreeMenu => self.tree_menu_overlay(window, cx),
             OverlayKind::DeletePath => self.delete_path_overlay(cx),
@@ -10355,6 +10738,16 @@ fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
 }
 
 /// 状态栏为 `path` 显示的语言名称。
+fn managed_key_file(key: &RemoteKey) -> Option<PathBuf> {
+    if !key.managed {
+        return None;
+    }
+    let directory = settings::keys_dir()?;
+    let directory = std::fs::canonicalize(&directory).unwrap_or(directory);
+    let path = std::fs::canonicalize(key.path()).ok()?;
+    path.starts_with(&directory).then_some(path)
+}
+
 fn language_label(path: &Path) -> &'static str {
     if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
         match name {

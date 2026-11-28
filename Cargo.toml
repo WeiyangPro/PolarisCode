@@ -20,8 +20,7 @@ jiff = "0.2"
 # SSH / SFTP 远程连接；纯 Rust 客户端，不链接 libssh2。
 russh = { version = "0.63.1", default-features = false, features = ["ring", "rsa", "flate2"] }
 russh-sftp = "2.3"
-# SSH 密钥生成与 SFTP 后台任务。
-rand = "0.10"
+# SFTP 后台任务。
 tokio = { version = "1", features = ["full"] }
 async-channel = "2"
 log = "0.4"
@@ -39,3 +38,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-cli
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[dev-dependencies]
+# 仅测试运行时生成临时 OpenSSH 私钥，产品不会生成密钥。
+rand = "0.10"
