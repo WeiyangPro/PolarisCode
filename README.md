@@ -2,7 +2,7 @@
 
 ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个主编辑窗口、固定活动栏、资源管理器与 Git 面板、一排标签页、一块代码编辑区，按需打开的设置/语法插件窗口，以及连上服务器后的独立远程工作窗口。它用 **Rust + GPUI** 写成，界面与交互来自 **Ely-GPUI-Components**，窗口质感沿用了 ELYTerminal 的毛玻璃方向，编辑器的光标、折叠、缩进和语法着色沿用 Ely 自家的 `CodeEditor`。
 
-> **状态**：**已在 Windows 10 Pro 19045 x64 上完成真实构建、单元测试与启动冒烟测试**。验证环境：Rust 1.100.0（`x86_64-pc-windows-msvc`）、Visual Studio 2022 Build Tools 17.14.45（MSVC 14.44 / Windows SDK 10.0.26100.0）。`cargo build` 通过，`cargo test` 64 项全部通过；启动冒烟测试成功创建 GPUI 窗口并完成 Direct3D 11.1 设备初始化。SSH/SFTP 通道已用 `test.rebex.net` 实测登录、列目录、打开远程文件、粘贴 OpenSSH 私钥到应用密钥库以及性能面板错误提示；性能监视器的真实 Linux `/proc` 数据需要在实际 Linux 服务器上验收。LSP 客户端已实现，但本机未安装 `rust-analyzer` 组件，真实语言服务器的端到端交互尚未实测。`Cargo.lock` 已提交。
+> **状态**：**已在 Windows 10 Pro 19045 x64 上完成真实构建、单元测试与启动冒烟测试**。验证环境：Rust 1.100.0（`x86_64-pc-windows-msvc`）、Visual Studio 2022 Build Tools 17.14.45（MSVC 14.44 / Windows SDK 10.0.26100.0）。`cargo build` 通过，`cargo test` 65 项全部通过；启动冒烟测试成功创建 GPUI 窗口并完成 Direct3D 11.1 设备初始化。SSH/SFTP 通道已用 `test.rebex.net` 实测登录、列目录、打开远程文件、粘贴 OpenSSH 私钥到应用密钥库以及性能面板错误提示；性能监视器的真实 Linux `/proc` 数据需要在实际 Linux 服务器上验收。LSP 客户端已实现，但本机未安装 `rust-analyzer` 组件，真实语言服务器的端到端交互尚未实测。`Cargo.lock` 已提交。
 
 **已验证环境**
 
@@ -15,7 +15,7 @@ ElyCode 是 Ely 产品家族里的轻量代码 / 文本编辑器：一个主编�
 | Windows SDK | 10.0.26100.0 |
 | GPUI | `gpui-pre = 0.3.12` |
 | Ely 组件库 | rev `3a7f960b457b6c0d155264a97923f1e85062ad03` |
-| 测试 | `cargo test`：64 passed |
+| 测试 | `cargo test`：65 passed |
 | 冒烟测试 | 窗口启动、NVIDIA GTX 1060 / Direct3D 11.1 初始化成功 |
 | SSH / SFTP | `russh 0.63.3` + `russh-sftp 2.4.0`；已实测 `test.rebex.net` 登录、目录读取、远程文件编辑与密钥库表单 |
 | 远程终端 | 调用系统 OpenSSH `ssh`（Windows 10 自带可选组件或 Git 自带） |
@@ -174,7 +174,7 @@ set RUST_LOG=elycode=debug,ely_gpui_component=info
 ### 5. 测试与检查
 
 ```bash
-cargo test          # 纯逻辑测试：文件读取、搜索、符号、Git、语法插件、主题、设置、密钥库与性能采集解析（当前 64 项）
+cargo test          # 纯逻辑测试：文件读取、搜索、符号、Git、语法插件、主题、设置、密钥库与性能采集解析（当前 65 项）
 cargo fmt --check   # 格式
 cargo clippy --all-targets
 ```
@@ -224,7 +224,7 @@ cargo clippy --all-targets
 
 没有单独的深色主题开关，也没有浅色/深色/跟随系统分类；“恢复 Ely 主题”会按当前系统外观选择单套 Ely Light 或 Ely Dark。
 
-“创建主题”卡片会复制 Ely Dark 生成自定义主题，立即保存到设置。自定义主题可以改名、编辑 ELYTerminal 的 21 个颜色槽（背景、前景、光标、光标文字、选择背景 + ANSI 0–15），并额外提供“选中文字”颜色；它用于强调色/高亮背景上的选中项文字，例如侧栏当前栏目、主按钮和开关。选中文字留空时会按强调色自动选择黑/白对比色，也可以手动覆盖。删除后当前主题回到 Ely Dark。
+“创建主题”卡片会复制 Ely Dark 生成自定义主题，立即保存到设置。自定义主题可以改名、编辑 ELYTerminal 的 21 个颜色槽（背景、前景、光标、光标文字、选择背景 + ANSI 0–15），并额外提供“选中文字”颜色；它用于强调色/高亮背景上的选中项文字，例如侧栏当前栏目、主按钮和开关。输入框、开关、滑块等控件的焦点描边不再直接使用终端光标色，而是以主题强调色为主、混入少量光标色，避免白色终端光标让所有主题的焦点状态都变成白色。选中文字留空时会按强调色自动选择黑/白对比色，也可以手动覆盖。删除后当前主题回到 Ely Dark。
 
 设置窗口的关闭、Esc 和再次点击活动栏底部的设置入口都只影响设置窗口；顶栏不再重复放置设置按钮。其他浮层（快速打开、命令面板、查找、搜索、大纲、符号、补全、悬停）仍使用原来的窗口内弹层设计。
 

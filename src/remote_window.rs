@@ -2426,7 +2426,7 @@ fn menu_item(
         .cursor_pointer()
         .text_size(px(13.0))
         .text_color(color)
-        .hover(|style| style.bg(gpui::white().opacity(0.06)))
+        .hover(|style| style.bg(color.opacity(0.1)))
         .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
         .on_click(on_click)
         .child(Icon::new(icon).size(IconSize::Sm).color(color))

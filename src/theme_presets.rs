@@ -412,7 +412,15 @@ fn build_palette(colors: &TerminalColors) -> Palette {
         Hsla::white()
     };
     palette.on_media = if dark { Hsla::white() } else { Hsla::black() };
-    palette.focus = colors.cursor;
+    // UI 焦点描边与编辑器光标共用 Ely 的 focus 令牌。终端光标经常是纯白，
+    // 直接把它用于 focus 会让所有主题的输入框/开关/滑块焦点都变成白色；
+    // 这里以主题强调色为主、保留少量光标色，让焦点状态也是主题配色的一部分。
+    let focus_accent = if colors.ansi[4].s < 0.15 && colors.ansi[4].l > 0.75 {
+        colors.ansi[6]
+    } else {
+        colors.ansi[4]
+    };
+    palette.focus = focus_accent.mix(&colors.cursor, 0.1);
     palette.link = colors.ansi[6];
     palette.selection = colors.selection;
     palette.success = colors.ansi[2];
@@ -513,6 +521,16 @@ mod tests {
         );
         let next = CustomTheme::from_ely_dark(std::slice::from_ref(&custom), "二".to_string());
         assert_eq!(next.id, "custom-2");
+    }
+
+    #[test]
+    fn focus_state_uses_theme_color_not_a_white_cursor() {
+        let theme = find("catppuccin-mocha").expect("内置主题");
+        let focus = theme.palette.focus;
+        assert_ne!(focus, gpui::Hsla::white());
+        assert!(focus.l < 0.9, "焦点色不应接近纯白：{focus:?}");
+        assert!(focus.s > 0.1, "焦点色应保留主题的色相：{focus:?}");
+        assert_ne!(focus, theme.palette.fg);
     }
 
     #[test]
