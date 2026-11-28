@@ -33,7 +33,7 @@ use ely_gpui_component::{
     settings::{SettingsRow, SettingsSection},
     shell::{
         ColumnShell, ResizeBorder, ShellColumn, StatusBar, StatusBarItem, WindowControls,
-        drag_region,
+        drag_region, guard_close,
     },
     theme::{
         ActiveTheme, ControlSize, Elevation, IconSize, Mode, Palette, Radius, TextSize, Theme,
@@ -181,7 +181,7 @@ struct DeleteTarget {
 enum SettingsPage {
     /// 字体、光标、滚动、语言服务。
     #[default]
-    Editor,
+    System,
     /// 主题、玻璃、背景。
     Appearance,
     /// SSH 保活与断线重连。
@@ -192,7 +192,7 @@ impl SettingsPage {
     fn key(self) -> &'static str {
         match self {
             Self::Appearance => "appearance",
-            Self::Editor => "editor",
+            Self::System => "system",
             Self::Remote => "remote",
         }
     }
@@ -200,7 +200,7 @@ impl SettingsPage {
     fn title(self) -> &'static str {
         match self {
             Self::Appearance => "外观设置",
-            Self::Editor => "编辑器设置",
+            Self::System => "系统设置",
             Self::Remote => "远程设置",
         }
     }
@@ -244,17 +244,29 @@ impl ExplorerTab {
     }
 }
 
-/// 设置窗口左侧的栏目；以后加模块只需在这里加一项和对应的页面。
-const SETTINGS_SECTIONS: [(SettingsPage, &str, &str, IconName); 3] = [
-    (SettingsPage::Editor, "editor", "编辑器设置", IconName::Code),
-    (
-        SettingsPage::Appearance,
-        "appearance",
-        "外观设置",
-        IconName::Palette,
-    ),
+/// 设置窗口左侧的普通栏目；新增模块加在这里。
+///
+/// 外观固定放在最后，不加入这个数组，由 settings_sections 追加。
+const SETTINGS_SECTIONS: [(SettingsPage, &str, &str, IconName); 2] = [
+    (SettingsPage::System, "system", "系统设置", IconName::Code),
     (SettingsPage::Remote, "remote", "远程设置", IconName::Server),
 ];
+
+/// 永远排在最后的“外观设置”。
+const APPEARANCE_SECTION: (SettingsPage, &str, &str, IconName) = (
+    SettingsPage::Appearance,
+    "appearance",
+    "外观设置",
+    IconName::Palette,
+);
+
+/// 左侧栏目顺序：普通栏目按声明顺序，外观永远追加在最后。
+fn settings_sections() -> impl Iterator<Item = (SettingsPage, &'static str, &'static str, IconName)>
+{
+    SETTINGS_SECTIONS
+        .into_iter()
+        .chain(std::iter::once(APPEARANCE_SECTION))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemoteManagerTab {
@@ -594,6 +606,8 @@ pub struct ElyCodeApp {
     focus_root: bool,
     /// 文件操作完成后在下一次有窗口时打开的路径。
     pending_open_path: Option<PathBuf>,
+    /// 下一次打开待处理路径时，是否把它作为新的单文件工作区。
+    pending_open_new_workspace: bool,
     /// 恢复会话时为真，避免把还原的标签页当成新的“最近项目”。
     suppress_project_history: bool,
     cursor_trail: Option<CursorTrail>,
@@ -653,6 +667,8 @@ pub struct ElyCodeApp {
     notice: Option<Notice>,
     notice_serial: u64,
     _appearance: Subscription,
+    /// 退出应用前清空编辑器标签并持久化会话。
+    _quit: Subscription,
 }
 
 impl ElyCodeApp {
@@ -692,6 +708,10 @@ impl ElyCodeApp {
         if let Some(font) = settings.mono_font.clone() {
             Theme::update(cx, |theme| theme.mono_family = font.into());
         }
+        let quit = cx.on_app_quit(|this, cx| {
+            this.clear_tabs_for_exit(cx);
+            async {}
+        });
         let mut app = Self {
             focus,
             settings,
@@ -718,6 +738,7 @@ impl ElyCodeApp {
             pending_lsp_open: None,
             focus_root: false,
             pending_open_path: None,
+            pending_open_new_workspace: false,
             suppress_project_history: false,
             cursor_trail: None,
             trail_last: None,
@@ -725,7 +746,7 @@ impl ElyCodeApp {
             caret_glide: None,
             caret_glide_generation: 0,
             scroll_epoch: Arc::new(AtomicU64::new(0)),
-            settings_page: SettingsPage::Editor,
+            settings_page: SettingsPage::System,
             sidebar_panel: SidebarPanel::Explorer,
             remote_tab: RemoteManagerTab::Connections,
             explorer_drag_start: None,
@@ -751,6 +772,7 @@ impl ElyCodeApp {
             notice: None,
             notice_serial: 0,
             _appearance: appearance,
+            _quit: quit,
         };
         if let Some(root) = workspace {
             app.load_workspace(root, true, cx);
@@ -1637,8 +1659,8 @@ impl ElyCodeApp {
         }
     }
 
-    /// 统一清空运行时编辑环境；不修改持久化的上次工作目标。
-    fn clear_open_environment(&mut self, cx: &mut Context<Self>) {
+    /// 关闭所有编辑器文档并停止对应的语言服务；保留当前工作区与持久化状态。
+    fn close_all_documents(&mut self, _cx: &mut Context<Self>) {
         let open_paths: Vec<PathBuf> = self
             .docs
             .iter()
@@ -1654,10 +1676,36 @@ impl ElyCodeApp {
         self.trail_last = None;
         self.caret_glide = None;
         self.pending_open_path = None;
+        self.pending_open_new_workspace = false;
+        self.pending_lsp_open = None;
+        self.find = None;
+        self.search = None;
+        self.completion = None;
+        self.hover = None;
+    }
+
+    /// 统一清空运行时编辑环境；不修改持久化的上次工作目标。
+    fn clear_open_environment(&mut self, cx: &mut Context<Self>) {
+        self.close_all_documents(cx);
         self.workspace = None;
         self.tree = None;
         self.files.clear();
+        self.overlay = Overlay::None;
+        self.overlay_window = None;
         self.reset_project_services(cx);
+    }
+
+    /// 退出应用前清空编辑器标签，并确保下次启动不会恢复本次标签。
+    fn clear_tabs_for_exit(&mut self, cx: &mut Context<Self>) {
+        let session_empty = self.settings.session.open_files.is_empty()
+            && self.settings.session.active_file.is_none();
+        if self.docs.is_empty() && session_empty && self.pending_open_path.is_none() {
+            return;
+        }
+        self.close_all_documents(cx);
+        self.settings.session = EditorSession::default();
+        self.persist();
+        log::info!("应用：退出前已清空编辑器标签");
     }
 
     /// 关闭所有标签和目录，回到编辑器未打开任何项目的状态。
@@ -1674,6 +1722,75 @@ impl ElyCodeApp {
         self.set_notice("已退出当前项目", false, cx);
         log::info!("项目：已退出当前编辑环境，标签页已关闭");
         cx.notify();
+    }
+
+    /// 切换工作区前的安全检查；有未保存文档时保留当前标签，避免静默丢失内容。
+    fn can_switch_workspace(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.docs.iter().any(|doc| doc.dirty) {
+            self.set_notice("有未保存文件，保存或关闭后再切换工作区", true, cx);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// 切换到另一个文件夹工作区，先清空旧工作区的所有标签和会话。
+    fn switch_workspace_folder(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let root = std::path::absolute(&root).unwrap_or(root);
+        if !root.is_dir() {
+            self.set_notice(format!("{} 不是文件夹", root.display()), true, cx);
+            return;
+        }
+        if !self.can_switch_workspace(cx) {
+            return;
+        }
+        self.clear_open_environment(cx);
+        self.settings.session = EditorSession::default();
+        self.settings.last_folder = None;
+        self.settings.last_project = None;
+        self.pending_focus = true;
+        self.persist();
+        self.load_workspace(root, false, cx);
+    }
+
+    /// 切换到一个新的单文件工作区，先清空旧文件/文件夹工作区的所有标签和会话。
+    fn switch_workspace_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = if path.is_absolute() {
+            path
+        } else {
+            match std::env::current_dir() {
+                Ok(dir) => dir.join(path),
+                Err(error) => {
+                    self.set_notice(format!("没有当前文件夹：{error}"), true, cx);
+                    return;
+                }
+            }
+        };
+        let path = std::path::absolute(&path).unwrap_or(path);
+        if !path.is_file() {
+            self.set_notice(format!("{} 不是文件", path.display()), true, cx);
+            return;
+        }
+        if let Err(error) = files::read_text(&path) {
+            self.set_notice(format!("{}：{error}", path.display()), true, cx);
+            return;
+        }
+        if !self.can_switch_workspace(cx) {
+            return;
+        }
+        self.clear_open_environment(cx);
+        self.settings.session = EditorSession::default();
+        self.settings.last_folder = None;
+        self.settings.last_project = None;
+        self.settings.sidebar = true;
+        self.pending_focus = true;
+        self.persist();
+        self.open_path(path, window, cx, false, false);
     }
 
     /// 打开资源管理器右键菜单。
@@ -1746,7 +1863,7 @@ impl ElyCodeApp {
                     tree.expand(&parent);
                 }
                 self.refresh_index();
-                self.queue_open(path.clone(), cx);
+                self.queue_open(path.clone(), false, cx);
                 self.refresh_git(cx);
                 self.set_notice(format!("已新建 {}", path.display()), false, cx);
             }
@@ -2313,8 +2430,9 @@ impl ElyCodeApp {
     }
 
     /// 在下一帧打开路径并展开侧栏；原生选择器和新建文件共用。
-    fn queue_open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn queue_open(&mut self, path: PathBuf, new_workspace: bool, cx: &mut Context<Self>) {
         self.pending_open_path = Some(path);
+        self.pending_open_new_workspace = new_workspace;
         self.settings.sidebar = true;
         cx.notify();
     }
@@ -2375,15 +2493,27 @@ impl ElyCodeApp {
         .detach();
     }
 
-    /// 用系统对话框选择一个独立文件；不把它的父目录当成新项目。
+    /// 用系统对话框打开文件；没有文件夹时进入单文件工作区，有文件夹时加入当前工作区。
     fn choose_file(&mut self, cx: &mut Context<Self>) {
+        self.choose_file_with(false, cx);
+    }
+
+    /// 最近项目菜单的“打开文件”：始终作为新的单文件工作区打开。
+    fn choose_project_file(&mut self, cx: &mut Context<Self>) {
+        self.choose_file_with(true, cx);
+    }
+
+    fn choose_file_with(&mut self, as_project: bool, cx: &mut Context<Self>) {
         self.pick_path(
             cx,
             true,
             false,
             "打开文件",
             "文件选择器",
-            |this, path, cx| this.queue_open(path, cx),
+            move |this, path, cx| {
+                let new_workspace = as_project || this.workspace.is_none();
+                this.queue_open(path, new_workspace, cx);
+            },
         );
     }
 
@@ -2395,7 +2525,7 @@ impl ElyCodeApp {
             true,
             "打开文件夹",
             "文件夹选择器",
-            |this, path, cx| this.load_workspace(path, false, cx),
+            |this, path, cx| this.switch_workspace_folder(path, cx),
         );
     }
 
@@ -2413,7 +2543,7 @@ impl ElyCodeApp {
                     std::fs::write(&path, "").map_err(|error| error.to_string())
                 };
                 match result {
-                    Ok(()) => this.queue_open(path, cx),
+                    Ok(()) => this.queue_open(path, false, cx),
                     Err(error) => {
                         this.set_notice(format!("无法创建 {}：{error}", path.display()), true, cx)
                     }
@@ -2523,22 +2653,6 @@ impl ElyCodeApp {
         project
     }
 
-    /// 更新一条已有记录的最近打开时间，不新增记录。
-    fn touch_project_record(&mut self, path: &Path) {
-        let text = path.to_string_lossy().to_string();
-        if let Some(project) = self
-            .settings
-            .recent_projects
-            .iter_mut()
-            .find(|project| project.path == text)
-        {
-            project.opened_at = now_seconds();
-            self.settings
-                .recent_projects
-                .sort_by(|a, b| b.opened_at.cmp(&a.opened_at));
-        }
-    }
-
     /// 文件只有在没有打开目录时才算一个独立“项目”；目录内的文件不污染最近项目。
     fn remember_opened_file(&mut self, path: &Path) {
         if self.suppress_project_history || self.workspace.is_some() {
@@ -2547,7 +2661,7 @@ impl ElyCodeApp {
         self.settings.last_project = Some(self.remember_project(path, false));
     }
 
-    /// 保存当前标签页顺序与活动文件，供下次启动时恢复编辑进度。
+    /// 保存当前标签页顺序与活动文件，供异常终止后的恢复。
     fn remember_session(&mut self) {
         let open_files: Vec<String> = self
             .docs
@@ -4530,7 +4644,7 @@ impl ElyCodeApp {
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings_page(SettingsPage::Editor, window, cx);
+        self.open_settings_page(SettingsPage::System, window, cx);
     }
 
     /// 打开设置，并切到指定栏目。
@@ -7692,7 +7806,7 @@ impl ElyCodeApp {
                     let path = path.clone();
                     let folder = folder.clone();
                     let _ = this.update(cx, |this, cx| {
-                        this.load_workspace(path.clone(), false, cx);
+                        this.switch_workspace_folder(path.clone(), cx);
                         log::info!("工作区：重新打开 {folder}");
                     });
                 })
@@ -8332,11 +8446,9 @@ impl ElyCodeApp {
         let selected_text = colors.on_accent;
         let text_sm = cx.theme().text_size(TextSize::Sm);
         let radius = cx.theme().radius(Radius::Md);
-        let rows = SETTINGS_SECTIONS
-            .iter()
+        let rows = settings_sections()
             .map(|(page, key, name, icon)| {
                 let this = cx.entity();
-                let page = *page;
                 let on = page == selected;
                 let ink = if on { selected_text } else { colors.fg_muted };
                 div()
@@ -8361,8 +8473,8 @@ impl ElyCodeApp {
                             cx.notify();
                         });
                     })
-                    .child(Icon::new(*icon).size(IconSize::Sm).color(ink))
-                    .child(div().text_size(text_sm).child(*name))
+                    .child(Icon::new(icon).size(IconSize::Sm).color(ink))
+                    .child(div().text_size(text_sm).child(name))
             })
             .collect::<Vec<_>>();
         div()
@@ -8377,7 +8489,7 @@ impl ElyCodeApp {
     fn settings_page_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let page = match self.settings_page {
             SettingsPage::Appearance => self.settings_appearance(window, cx),
-            SettingsPage::Editor => self.settings_editor(cx),
+            SettingsPage::System => self.settings_system(cx),
             SettingsPage::Remote => self.settings_remote(cx),
         };
         div()
@@ -8924,8 +9036,8 @@ impl ElyCodeApp {
         body.child(background_section).into_any_element()
     }
 
-    /// 编辑器设置：字体、光标、滚动与语言服务。
-    fn settings_editor(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    /// 系统设置：字体、光标、滚动与语言服务。
+    fn settings_system(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.entity();
         let Some(appearance) = &self.appearance else {
             return div().into_any_element();
@@ -9067,7 +9179,9 @@ impl ElyCodeApp {
         let startup_section = SettingsSection::new("启动").row(
             SettingsRow::new("启动时")
                 .description(match self.settings.startup {
-                    StartupMode::LastWork => "恢复上次打开的目录、文件和标签。".to_string(),
+                    StartupMode::LastWork => {
+                        "恢复上次打开的目录或文件；标签在退出时清空。".to_string()
+                    }
                     StartupMode::Home => "显示首页，资源管理器默认折叠。".to_string(),
                 })
                 .control(div().w(px(240.0)).child(startup)),
@@ -9938,14 +10052,13 @@ impl ElyCodeApp {
                     this.dismiss_overlay(cx);
                     if is_dir {
                         if open_path.is_dir() {
-                            this.load_workspace(open_path.clone(), false, cx);
+                            this.switch_workspace_folder(open_path.clone(), cx);
                         } else {
                             this.remove_project_record(&open_path, cx);
                             this.set_notice("目录不存在，已从最近项目移除", true, cx);
                         }
                     } else if open_path.is_file() {
-                        this.touch_project_record(&open_path);
-                        this.open_path(open_path.clone(), window, cx, false, false);
+                        this.switch_workspace_file(open_path.clone(), window, cx);
                     } else {
                         this.remove_project_record(&open_path, cx);
                         this.set_notice("文件不存在，已从最近项目移除", true, cx);
@@ -10142,7 +10255,7 @@ impl ElyCodeApp {
                 .on_click(move |_, _, cx| {
                     let _ = this.update(cx, |this, cx| {
                         this.dismiss_overlay(cx);
-                        this.choose_file(cx);
+                        this.choose_project_file(cx);
                     });
                 })
         };
@@ -10547,6 +10660,12 @@ impl Render for ElyCodeApp {
             self.overlay = Overlay::None;
             self.overlay_window = None;
         }
+        // 关闭主窗口时先清空标签并把空会话写盘，避免下次启动恢复旧标签。
+        let close = cx.entity();
+        guard_close(window, cx, move |_, cx| {
+            let _ = close.update(cx, |this, cx| this.clear_tabs_for_exit(cx));
+            true
+        });
         self.apply_glass_tokens(cx);
         self.apply_caret_visibility(cx);
         let colors = cx.theme().colors.clone();
@@ -10568,7 +10687,11 @@ impl Render for ElyCodeApp {
             self.open_lsp_location(location, window, cx);
         }
         if let Some(path) = self.pending_open_path.take() {
-            self.open_path(path, window, cx, false, false);
+            if std::mem::take(&mut self.pending_open_new_workspace) {
+                self.switch_workspace_file(path, window, cx);
+            } else {
+                self.open_path(path, window, cx, false, false);
+            }
         }
         if std::mem::take(&mut self.pending_focus) {
             let focus = self
@@ -11100,9 +11223,9 @@ fn theme_ui_preview(palette: &Palette) -> AnyElement {
                         .gap_1()
                         .p_2()
                         .bg(palette.sunken)
-                        .child(nav_item("编辑器设置", true))
+                        .child(nav_item("系统设置", true))
+                        .child(nav_item("远程设置", false))
                         .child(nav_item("外观设置", false))
-                        .child(nav_item("扩展", false))
                         .child(div().flex_1())
                         .child(
                             div()
@@ -11350,7 +11473,21 @@ mod tests {
     use ely_gpui_component::editor::Metrics;
     use gpui::px;
 
-    use super::{caret_point, extension_is, language_label};
+    use super::{SettingsPage, caret_point, extension_is, language_label, settings_sections};
+
+    #[test]
+    fn system_settings_comes_first_and_appearance_always_lasts() {
+        let sections: Vec<_> = settings_sections().collect();
+        assert_eq!(
+            sections.first().map(|section| section.0),
+            Some(SettingsPage::System)
+        );
+        assert_eq!(
+            sections.last().map(|section| section.0),
+            Some(SettingsPage::Appearance)
+        );
+        assert_eq!(SettingsPage::System.title(), "系统设置");
+    }
 
     #[test]
     fn extensions_name_their_languages() {
