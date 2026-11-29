@@ -1,0 +1,69 @@
+name: Linux release build
+
+# 只在需要时手动触发；Windows 包在本地构建，Linux 包由这个任务生成。
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "要构建的 tag，例如 v1.0.2"
+        required: true
+        default: "v1.0.2"
+
+permissions:
+  contents: read
+
+jobs:
+  linux-x86_64:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: 检出指定 tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version }}
+
+      - name: 安装 Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 cargo 构建
+        uses: Swatinem/rust-cache@v2
+
+      - name: 安装 Linux 构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config clang cmake \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libx11-xcb-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libfontconfig1-dev libfreetype6-dev \
+            libasound2-dev libudev-dev libzstd-dev \
+            libvulkan-dev unixodbc-dev libdbus-1-dev
+
+      - name: 构建 release
+        run: cargo build --release --locked
+
+      - name: 打包
+        run: |
+          set -eux
+          version="${{ inputs.version }}"
+          name="ElyCode-${version}-linux-x86_64"
+          mkdir -p "dist/${name}"
+          cp target/release/elycode "dist/${name}/elycode"
+          cp LICENSE "dist/${name}/LICENSE"
+          printf '%s\n' \
+            "ElyCode ${version} - Linux x86_64" \
+            "" \
+            "运行：./elycode" \
+            "" \
+            "要求：带 Wayland 或 X11 的 x86_64 Linux 桌面。" \
+            "Git 面板需要系统已安装 git；远程终端需要系统 OpenSSH ssh。" \
+            "Linux 版需要系统提供 SQLite；ODBC 数据库需要 unixODBC 驱动。" \
+            > "dist/${name}/README.txt"
+          tar -C dist -czf "${name}.tar.gz" "${name}"
+
+      - name: 上传 Linux 包
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: ElyCode-*-linux-x86_64.tar.gz
+          if-no-files-found: error

@@ -9835,6 +9835,7 @@ impl ElyCodeApp {
                 cx.notify();
             });
         });
+        let shell = glass::render_shell(shell, 0.45, window, cx);
         let content = ResizeBorder::new().child(
             FocusScope::new(&self.settings_focus)
                 .root()
@@ -10012,6 +10013,7 @@ impl ElyCodeApp {
                 cx.notify();
             });
         });
+        let shell = glass::render_shell(shell, 0.45, window, cx);
         let content = ResizeBorder::new().child(
             FocusScope::new(&self.syntax_focus)
                 .root()

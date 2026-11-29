@@ -1,6 +1,6 @@
 [package]
 name = "elycode"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT"
@@ -54,3 +54,16 @@ rand = "0.10"
 [patch."https://github.com/ELY-Open-Source/Ely-GPUI-Components.git"]
 # 本地修补 ConPTY 首帧 resize 丢失：终端布局稳定后再发一次窗口尺寸。
 ely-terminal = { path = "vendor/ely-terminal" }
+
+[patch.crates-io]
+# 修补 Windows 标题栏拖动：拖动期间不再每个 WM_MOVE 触发整窗重绘，
+# 避免模态拖动消息循环被渲染阻塞，窗口能立即跟随光标。
+gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+
+# 开发构建也优化依赖库，避免 GPUI 的渲染路径在 debug 下慢一个数量级。
+# 应用自身仍保留调试信息，便于断点调试。
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

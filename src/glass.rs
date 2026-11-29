@@ -6,8 +6,9 @@
 
 use std::path::Path;
 
-use ely_gpui_component::theme::Theme;
-use gpui::{App, Global, WindowBackgroundAppearance};
+use ely_gpui_component::shell::ColumnShell;
+use ely_gpui_component::theme::{ActiveTheme, Theme};
+use gpui::{AnyElement, App, Global, IntoElement, RenderOnce, Window, WindowBackgroundAppearance};
 
 use crate::settings::Settings;
 
@@ -93,11 +94,31 @@ pub fn apply_tokens(cx: &mut App) {
     colors.hover.a = alpha;
     colors.active.a = alpha;
     colors.overlay.a = overlay_alpha;
-    // 标题栏、活动栏和 ColumnShell 的地板使用 glass token；让这一层保持很轻，
-    // 避免它再叠在编辑器的 surface 下方，把远程窗口的玻璃效果重新盖成实色。
-    colors.glass.a = if state.glass || state.wallpaper {
-        (alpha * 0.45).clamp(0.15, 0.38)
-    } else {
-        1.0
-    };
+}
+
+/// 渲染带玻璃效果的 `ColumnShell`。
+///
+/// `ColumnShell::glass()` 会在整个窗口底部再铺一层 `colors.glass`。这一层
+/// 不透明时会和编辑器/面板的 `surface` 叠加，把玻璃区域压成接近实色。这里
+/// 只在渲染 shell 的这段时间里把底板降到你指定的透明度；shell 内部各面板
+/// 仍使用自己的半透明 token。
+///
+/// `ground_alpha` 为 0 时底板完全让位给内容（远程编辑器已有 `surface` 铺底）；
+/// 设置、语法插件这类以空页面为主的窗口保留少量底色，避免文字直接压在桌面上。
+///
+/// 覆盖只发生在当前渲染调用内，渲染结束立即恢复，不影响其他窗口。
+pub fn render_shell(
+    shell: ColumnShell,
+    ground_alpha: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    if !translucent(cx) {
+        return shell.into_any_element();
+    }
+    let saved = cx.theme().colors.glass;
+    cx.global_mut::<Theme>().colors.glass.a = ground_alpha.clamp(0.0, 1.0);
+    let rendered = RenderOnce::render(shell, window, cx).into_any_element();
+    cx.global_mut::<Theme>().colors.glass = saved;
+    rendered
 }

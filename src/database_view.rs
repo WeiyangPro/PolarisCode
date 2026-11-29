@@ -645,6 +645,7 @@ impl DatabaseView {
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
+        let transparent = glass::translucent(cx);
         let this = cx.entity();
         let (state_label, state_fg, state_bg) = match self.state {
             LinkState::Connecting => ("连接中", colors.warning, colors.warning_subtle),
@@ -692,7 +693,11 @@ impl DatabaseView {
             .gap_3()
             .border_b_1()
             .border_color(colors.border)
-            .bg(colors.surface)
+            .bg(if transparent {
+                gpui::transparent_black()
+            } else {
+                colors.surface
+            })
             .child(
                 div()
                     .flex_none()
@@ -1038,6 +1043,7 @@ impl DatabaseView {
     fn content_header(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
+        let transparent = glass::translucent(cx);
         let text_sm = theme.text_size(TextSize::Sm);
         let text_xs = theme.text_size(TextSize::Xs);
         let this = cx.entity();
@@ -1362,7 +1368,11 @@ impl DatabaseView {
             .gap_3()
             .border_b_1()
             .border_color(colors.border)
-            .bg(colors.surface)
+            .bg(if transparent {
+                gpui::transparent_black()
+            } else {
+                colors.surface
+            })
             .child(
                 div()
                     .flex()
@@ -1774,7 +1784,11 @@ impl DatabaseView {
                         .py_2()
                         .border_t_1()
                         .border_color(colors.border)
-                        .bg(colors.surface)
+                        .bg(if transparent {
+                            gpui::transparent_black()
+                        } else {
+                            colors.surface
+                        })
                         .child(
                             div()
                                 .flex()
@@ -2539,6 +2553,7 @@ impl DatabaseView {
     fn status_line(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
+        let transparent = glass::translucent(cx);
         let (text, error) = self
             .message
             .clone()
@@ -2557,7 +2572,11 @@ impl DatabaseView {
             .gap_1p5()
             .border_t_1()
             .border_color(colors.border)
-            .bg(colors.surface)
+            .bg(if transparent {
+                gpui::transparent_black()
+            } else {
+                colors.surface
+            })
             .text_size(theme.text_size(TextSize::Xs))
             .text_color(ink)
             .child(

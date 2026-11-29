@@ -612,6 +612,12 @@ impl RemoteWindow {
     }
     fn sftp_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
+        // 与主窗口资源管理器一致：玻璃模式下用 glass，普通模式下用 bg。
+        let background = if glass::translucent(cx) {
+            colors.glass
+        } else {
+            colors.bg
+        };
         let text_xs = cx.theme().text_size(TextSize::Xs);
         let text_sm = cx.theme().text_size(TextSize::Sm);
         let radius = cx.theme().radius(Radius::Sm);
@@ -831,6 +837,7 @@ impl RemoteWindow {
             .flex()
             .flex_col()
             .size_full()
+            .bg(background)
             .child(toolbar)
             .child({
                 let drop_this = cx.entity();
@@ -1507,6 +1514,7 @@ impl RemoteWindow {
             .min_h_0()
             .p_2()
             .overflow_y_scroll()
+            .bg(colors.surface)
             .child(
                 div()
                     .flex()
@@ -1522,6 +1530,9 @@ impl RemoteWindow {
 
     fn main_view(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
+        // 远程窗口右侧的栏头和底部 dock 与主窗口标题栏/状态栏同色。
+        let translucent = glass::translucent(cx);
+        let panel_bg = if translucent { colors.glass } else { colors.bg };
         let text_xs = cx.theme().text_size(TextSize::Xs);
         let text_sm = cx.theme().text_size(TextSize::Sm);
         let radius = cx.theme().radius(Radius::Sm);
@@ -1599,6 +1610,7 @@ impl RemoteWindow {
             .py_1()
             .border_b_1()
             .border_color(colors.border)
+            .bg(panel_bg)
             .children(tabs)
             .child(div().flex_1())
             .child(save);
@@ -1615,6 +1627,7 @@ impl RemoteWindow {
                 .flex()
                 .items_center()
                 .justify_center()
+                .bg(colors.surface)
                 .text_size(text_sm)
                 .text_color(colors.fg_subtle)
                 .child("未打开远程文件")
@@ -1720,6 +1733,7 @@ impl RemoteWindow {
             .border_t_1()
             .border_b_1()
             .border_color(colors.border)
+            .bg(panel_bg)
             .child(terminal_tab)
             .child(performance_tab)
             .child(div().flex_1())
@@ -1734,6 +1748,7 @@ impl RemoteWindow {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .bg(colors.surface)
                     .text_size(text_xs)
                     .text_color(colors.fg_subtle)
                     .child(
@@ -2412,7 +2427,7 @@ impl Render for RemoteWindow {
         let colors = cx.theme().colors.clone();
         let files = self.sftp_view(window, cx);
         let main = self.main_view(window, cx);
-        let mut shell = ColumnShell::new("remote-window")
+        let shell = ColumnShell::new("remote-window")
             .column(
                 ShellColumn::new("remote-files-column")
                     .width(px(310.0))
@@ -2424,9 +2439,27 @@ impl Render for RemoteWindow {
                     .title(self.connection.name.clone())
                     .child(main),
             );
-        if translucent {
-            shell = shell.glass();
-        }
+        let shell = if translucent {
+            // 主窗口的标题栏用 colors.glass；ColumnShell 的栏头没有自己的
+            // 背景，只能靠底板。这里把底板保持在内容之下，另铺一条与主窗口
+            // 标题栏同色的栏头条，避免栏头直接透出桌面、和下方内容割裂。
+            let shell = glass::render_shell(shell.glass(), 0.0, window, cx);
+            let header = div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(cx.theme().titlebar_height())
+                .bg(colors.glass);
+            div()
+                .relative()
+                .size_full()
+                .child(header)
+                .child(shell)
+                .into_any_element()
+        } else {
+            shell.into_any_element()
+        };
         let mut frame = ResizeBorder::new();
         if translucent {
             frame = frame.glass();
