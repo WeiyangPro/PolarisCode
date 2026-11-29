@@ -24,6 +24,7 @@ use gpui::{
 };
 
 use crate::{
+    glass,
     monitor::{
         CHART_POINTS, MonitorPhase, MonitorState, format_kib, format_load, format_percent,
         format_rate, format_uptime,
@@ -2406,6 +2407,8 @@ impl Render for RemoteWindow {
         }
         // 若首帧前已有远端文件到达，后执行的编辑器聚焦优先于终端。
         self.flush_pending_doc(window, cx);
+        glass::apply_tokens(cx);
+        let translucent = glass::translucent(cx);
         let colors = cx.theme().colors.clone();
         let files = self.sftp_view(window, cx);
         let main = self.main_view(window, cx);
@@ -2421,11 +2424,11 @@ impl Render for RemoteWindow {
                     .title(self.connection.name.clone())
                     .child(main),
             );
-        if self.settings.glass {
+        if translucent {
             shell = shell.glass();
         }
         let mut frame = ResizeBorder::new();
-        if self.settings.glass {
+        if translucent {
             frame = frame.glass();
         }
         let frame = frame.child(shell);
@@ -2435,7 +2438,7 @@ impl Render for RemoteWindow {
             .relative()
             .key_context("Remote")
             .on_action(cx.listener(|this, _: &SaveRemoteFile, _, cx| this.save_active(cx)))
-            .when(!self.settings.glass, |root| root.bg(colors.bg))
+            .when(!translucent, |root| root.bg(colors.bg))
             .child(frame)
             .children(overlay)
     }

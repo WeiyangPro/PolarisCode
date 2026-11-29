@@ -6,6 +6,7 @@ mod database;
 mod database_view;
 mod files;
 mod git;
+mod glass;
 mod lsp;
 mod monitor;
 mod remote;

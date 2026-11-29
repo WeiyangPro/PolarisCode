@@ -62,7 +62,7 @@ use crate::sidebar::{Panel as SidebarPanel, SidebarRail, Utility as SidebarUtili
 use crate::{
     files::{self, FileTree},
     git::panel::{Acted as GitActed, GitPanel},
-    lsp, search, settings,
+    glass, lsp, search, settings,
     settings::{
         CODE_BASE_PX, EDITOR_FONT_SIZES, EXPLORER_MAX_PX, EXPLORER_MIN_PX, EditorSession,
         RecentProject, Settings, StartupMode, UI_BASE_PX, UI_FONT_SIZES,
@@ -734,6 +734,8 @@ pub struct ElyCodeApp {
     settings_opening: bool,
     /// 设置窗口自己的焦点根。
     settings_focus: FocusHandle,
+    /// 已打开的远程工作窗口；玻璃和背景变更时要同步。
+    remote_windows: Vec<AnyWindowHandle>,
     /// 语法插件窗口句柄；关闭后下一次打开会重建。
     syntax_window: Option<AnyWindowHandle>,
     /// 语法插件窗口正在异步创建。
@@ -780,6 +782,7 @@ impl ElyCodeApp {
             cx.notify();
         });
         apply_theme_settings(&settings, cx);
+        glass::set(cx, &settings);
         if let Err(error) = syntax_plugins::install(cx, &settings.syntax_plugins) {
             log::error!("语法插件：用户插件加载失败，仅加载官方插件：{error}");
             if let Err(error) = syntax_plugins::install(cx, &[]) {
@@ -847,6 +850,7 @@ impl ElyCodeApp {
             settings_window: None,
             settings_opening: false,
             settings_focus,
+            remote_windows: Vec::new(),
             syntax_window: None,
             syntax_opening: false,
             syntax_focus,
@@ -2810,47 +2814,18 @@ impl ElyCodeApp {
     // 外观与命令
     // ---------------------------------------------------------------------
 
-    /// 是否有可用的背景图片。
-    fn has_wallpaper(&self) -> bool {
-        self.settings
-            .background_image
-            .as_deref()
-            .is_some_and(|path| Path::new(path).is_file())
+    /// 窗口是否使用透明/玻璃外观。
+    fn translucent(&self, cx: &App) -> bool {
+        glass::translucent(cx)
     }
 
-    /// 窗口是否使用透明/玻璃外观：开启玻璃或有背景图片。
-    fn translucent(&self) -> bool {
-        self.settings.glass || self.has_wallpaper()
+    fn background(&self, cx: &App) -> WindowBackgroundAppearance {
+        glass::background(cx)
     }
 
-    fn background(&self) -> WindowBackgroundAppearance {
-        if self.settings.glass {
-            WindowBackgroundAppearance::Blurred
-        } else if self.has_wallpaper() {
-            WindowBackgroundAppearance::Transparent
-        } else {
-            WindowBackgroundAppearance::Opaque
-        }
-    }
-
-    /// 让编辑区、标签页和状态栏也参与玻璃效果。
-    ///
-    /// Ely 组件直接读取主题里的 `surface` / `sunken` / `bg`，所以这里改的是
-    /// 当前显示的颜色本身；不做乘法，每次渲染都用固定透明度覆盖，避免越叠越淡。
+    /// 让所有窗口的编辑区、标签页和面板使用同一套玻璃 token。
     fn apply_glass_tokens(&self, cx: &mut Context<Self>) {
-        let alpha = if self.translucent() {
-            (0.52 + 0.34 * self.settings.background_opacity).clamp(0.55, 0.88)
-        } else {
-            1.0
-        };
-        let overlay_alpha = alpha.max(0.94);
-        let colors = &mut cx.global_mut::<Theme>().colors;
-        colors.bg.a = alpha;
-        colors.surface.a = alpha;
-        colors.sunken.a = alpha;
-        colors.hover.a = alpha;
-        colors.active.a = alpha;
-        colors.overlay.a = overlay_alpha;
+        glass::apply_tokens(cx);
     }
 
     /// 滑动光标期间临时把原生光标颜色透明；滑动结束后恢复。
@@ -2866,28 +2841,38 @@ impl ElyCodeApp {
     /// 当前窗口立即更新；其他窗口放到 effect cycle 末尾，避免在设置窗口自己的
     /// 事件回调里再次更新同一个窗口。
     fn apply_window_backgrounds(&self, current: Option<&mut Window>, cx: &mut Context<Self>) {
-        let appearance = self.background();
+        let appearance = glass::background(cx);
         if let Some(window) = current {
             window.set_background_appearance(appearance);
         }
         let main = self.main_window;
         let settings = self.settings_window;
         let syntax = self.syntax_window;
+        let remotes = self.remote_windows.clone();
         let app = cx.entity();
         cx.defer(move |cx| {
-            let _ = app.update(cx, |app, cx| {
-                let appearance = app.background();
+            let _ = app.update(cx, |_, cx| {
+                let appearance = glass::background(cx);
                 let _ = main.update(cx, |_, window, _| {
                     window.set_background_appearance(appearance);
+                    window.refresh();
                 });
                 if let Some(settings) = settings {
                     let _ = settings.update(cx, |_, window, _| {
                         window.set_background_appearance(appearance);
+                        window.refresh();
                     });
                 }
                 if let Some(syntax) = syntax {
                     let _ = syntax.update(cx, |_, window, _| {
                         window.set_background_appearance(appearance);
+                        window.refresh();
+                    });
+                }
+                for handle in remotes {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.set_background_appearance(appearance);
+                        window.refresh();
                     });
                 }
             });
@@ -2896,6 +2881,7 @@ impl ElyCodeApp {
 
     fn set_glass(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.glass = on;
+        glass::set(cx, &self.settings);
         self.apply_window_backgrounds(Some(window), cx);
         self.persist();
         cx.notify();
@@ -2904,6 +2890,7 @@ impl ElyCodeApp {
     /// 设置或清除背景图片路径。
     fn set_wallpaper_path(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         self.settings.background_image = path.map(|path| path.to_string_lossy().to_string());
+        glass::set(cx, &self.settings);
         self.apply_window_backgrounds(None, cx);
         self.persist();
         cx.notify();
@@ -4782,7 +4769,7 @@ impl ElyCodeApp {
         }
         self.settings_opening = true;
         let app = cx.entity();
-        let background = self.background();
+        let background = self.background(cx);
         cx.defer(move |cx| {
             let root = app.clone();
             let options = WindowOptions {
@@ -4869,7 +4856,7 @@ impl ElyCodeApp {
         }
         self.syntax_opening = true;
         let app = cx.entity();
-        let background = self.background();
+        let background = self.background(cx);
         cx.defer(move |cx| {
             let root = app.clone();
             let options = WindowOptions {
@@ -5053,7 +5040,7 @@ impl ElyCodeApp {
         let text_sm = cx.theme().text_size(TextSize::Sm);
         let text_xs = cx.theme().text_size(TextSize::Xs);
         let traffic_inset = cx.theme().traffic_light_inset();
-        let translucent = self.translucent();
+        let translucent = self.translucent(cx);
         let workspace = self.workspace_label();
         let doc_title = self
             .active
@@ -5232,7 +5219,7 @@ impl ElyCodeApp {
     /// 左侧固定活动栏：上方是板块切换，下方是应用功能入口。
     fn activity_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
-        let background = if self.translucent() {
+        let background = if self.translucent(cx) {
             colors.glass
         } else {
             colors.bg
@@ -5351,7 +5338,7 @@ impl ElyCodeApp {
         // 收起时先让宽度动画把内容和背景一起裁掉，动画结束后再卸载面板，
         // 避免面板先变透明、编辑器随后才移动的割裂感。
         let content_visible = !collapsed || collapsing;
-        let background = if self.translucent() {
+        let background = if self.translucent(cx) {
             colors.glass
         } else {
             colors.bg
@@ -8230,7 +8217,7 @@ impl ElyCodeApp {
     ) {
         let settings = self.settings.clone();
         let policy = RemotePolicy::from_settings(&self.settings);
-        let background = self.background();
+        let background = self.background(cx);
         let app = cx.entity();
         cx.defer(move |cx| {
             let options = WindowOptions {
@@ -8263,7 +8250,9 @@ impl ElyCodeApp {
                     )
                 })
             }) {
-                Ok(_) => {
+                Ok(handle) => {
+                    let any: AnyWindowHandle = handle.into();
+                    let _ = app.update(cx, |this, _| this.remote_windows.push(any));
                     log::info!("远程：已打开工作窗口");
                 }
                 Err(error) => {
@@ -8916,7 +8905,7 @@ impl ElyCodeApp {
             (false, true) => "Ctrl+P 快速打开  ·  Ctrl+N 新建文件  ·  Ctrl+Shift+P 命令面板",
             (false, false) => "Ctrl+N 新建文件  ·  Ctrl+O 打开文件夹  ·  Ctrl+Shift+P 命令面板",
         };
-        let background = if self.translucent() {
+        let background = if self.translucent(cx) {
             colors.bg.opacity(0.72)
         } else {
             colors.bg
@@ -9514,6 +9503,8 @@ impl ElyCodeApp {
 
     fn set_background_opacity(&mut self, value: f32, cx: &mut Context<Self>) {
         self.settings.background_opacity = value.clamp(0.2, 1.0);
+        glass::set(cx, &self.settings);
+        self.apply_window_backgrounds(None, cx);
         self.persist();
         cx.notify();
     }
@@ -9834,7 +9825,7 @@ impl ElyCodeApp {
         let mut shell = ColumnShell::new("settings-window")
             .column(nav_column)
             .column(page_column);
-        if self.translucent() {
+        if self.translucent(cx) {
             shell = shell.glass();
         }
         let close = cx.entity();
@@ -9857,7 +9848,7 @@ impl ElyCodeApp {
         };
         div()
             .size_full()
-            .when(!self.translucent(), |root| root.bg(colors.bg))
+            .when(!self.translucent(cx), |root| root.bg(colors.bg))
             .key_context("Settings")
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key != "escape" {
@@ -10011,7 +10002,7 @@ impl ElyCodeApp {
             .title("语法插件")
             .child(page);
         let mut shell = ColumnShell::new("syntax-window").column(column);
-        if self.translucent() {
+        if self.translucent(cx) {
             shell = shell.glass();
         }
         let close = cx.entity();
@@ -10034,7 +10025,7 @@ impl ElyCodeApp {
         };
         div()
             .size_full()
-            .when(!self.translucent(), |root| root.bg(colors.bg))
+            .when(!self.translucent(cx), |root| root.bg(colors.bg))
             .key_context("SyntaxPlugins")
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if event.keystroke.key != "escape" {
@@ -11946,7 +11937,7 @@ impl Render for ElyCodeApp {
         let colors = cx.theme().colors.clone();
         let font = cx.theme().font_family.clone();
         let base = cx.theme().text_size(TextSize::Base);
-        let translucent = self.translucent();
+        let translucent = self.translucent(cx);
         let title = match self.active.and_then(|ix| self.docs.get(ix)) {
             Some(doc) if doc.dirty => format!("• {} — {TITLE}", doc.title),
             Some(doc) => format!("{} — {TITLE}", doc.title),

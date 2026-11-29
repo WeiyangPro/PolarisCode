@@ -19,9 +19,12 @@ use gpui::{
 };
 use jiff::{Timestamp, tz::TimeZone};
 
-use crate::database::{
-    DatabaseConnection, DatabaseEvent, DatabaseEvents, DatabaseSession, DbQueryResult, DbTable,
-    DbTableData, spawn,
+use crate::{
+    database::{
+        DatabaseConnection, DatabaseEvent, DatabaseEvents, DatabaseSession, DbQueryResult, DbTable,
+        DbTableData, spawn,
+    },
+    glass,
 };
 
 /// 数据库工作页主区域的两个视图。
@@ -759,6 +762,7 @@ impl DatabaseView {
     fn schema_panel(&mut self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
+        let transparent = glass::translucent(cx);
         let this = cx.entity();
         let filter = self.schema_filter.read(cx).text().trim().to_lowercase();
         let filtering = !filter.is_empty();
@@ -973,7 +977,11 @@ impl DatabaseView {
             .flex_col()
             .border_r_1()
             .border_color(colors.border)
-            .bg(colors.surface)
+            .bg(if transparent {
+                gpui::transparent_black()
+            } else {
+                colors.surface
+            })
             .child(
                 div()
                     .flex_none()
@@ -1372,6 +1380,12 @@ impl DatabaseView {
     fn data_panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
+        let transparent = glass::translucent(cx);
+        let grid_bg = if transparent {
+            gpui::transparent_black()
+        } else {
+            colors.sunken
+        };
         let text_xs = theme.text_size(TextSize::Xs);
         let Some(data) = &self.data else {
             let failed = self.table_error.is_some();
@@ -1485,7 +1499,7 @@ impl DatabaseView {
                 .flex_none()
                 .w_full()
                 .h(px(GRID_HEADER_HEIGHT))
-                .bg(colors.sunken)
+                .bg(grid_bg)
                 .border_b_1()
                 .border_color(colors.border)
                 .child(
@@ -1499,7 +1513,7 @@ impl DatabaseView {
                         .pr_2()
                         .border_r_1()
                         .border_color(colors.border)
-                        .bg(colors.sunken)
+                        .bg(grid_bg)
                         .text_size(px(10.0))
                         .text_color(colors.fg_subtle)
                         .child("#"),
@@ -1520,7 +1534,7 @@ impl DatabaseView {
                                 .px_3()
                                 .border_r_1()
                                 .border_color(colors.border)
-                                .bg(colors.sunken)
+                                .bg(grid_bg)
                                 .overflow_hidden()
                                 .child(
                                     div()
@@ -1554,7 +1568,7 @@ impl DatabaseView {
                                 )
                         }),
                 )
-                .child(div().flex_1().min_w_0().h_full().bg(colors.sunken));
+                .child(div().flex_1().min_w_0().h_full().bg(grid_bg));
             let body_rows = rows.iter().enumerate().map(|(row_index, row)| {
                 let highlighted = selected_row == Some(row_index);
                 let cells = row.iter().enumerate().map(|(cell_index, value)| {
@@ -1576,7 +1590,7 @@ impl DatabaseView {
                         .border_r_1()
                         .border_b_1()
                         .border_color(colors.border)
-                        .when(row_index % 2 == 1, |cell| cell.bg(colors.sunken))
+                        .when(row_index % 2 == 1, |cell| cell.bg(grid_bg))
                         .when(highlighted, |cell| cell.bg(colors.active))
                         .when(cell_selected, |cell| {
                             cell.bg(colors.active).border_1().border_color(colors.focus)
@@ -1650,7 +1664,7 @@ impl DatabaseView {
                             .border_r_1()
                             .border_b_1()
                             .border_color(colors.border)
-                            .when(row_index % 2 == 1, |cell| cell.bg(colors.sunken))
+                            .when(row_index % 2 == 1, |cell| cell.bg(grid_bg))
                             .when(highlighted, |cell| cell.bg(colors.active))
                             .text_size(px(10.0))
                             .text_color(if highlighted {
@@ -1668,7 +1682,7 @@ impl DatabaseView {
                             .h_full()
                             .border_b_1()
                             .border_color(colors.border)
-                            .when(row_index % 2 == 1, |cell| cell.bg(colors.sunken))
+                            .when(row_index % 2 == 1, |cell| cell.bg(grid_bg))
                             .when(highlighted, |cell| cell.bg(colors.active)),
                     )
                     .into_any_element()
@@ -1990,6 +2004,12 @@ impl DatabaseView {
         let theme = cx.theme();
         let colors = theme.colors.clone();
         let text_xs = theme.text_size(TextSize::Xs);
+        let transparent = glass::translucent(cx);
+        let grid_bg = if transparent {
+            gpui::transparent_black()
+        } else {
+            colors.sunken
+        };
         let columns = &result.columns;
         let rows = &result.rows;
         let widths: Vec<f32> = columns
@@ -2003,7 +2023,7 @@ impl DatabaseView {
             .flex_none()
             .w_full()
             .h(px(GRID_HEADER_HEIGHT))
-            .bg(colors.sunken)
+            .bg(grid_bg)
             .border_b_1()
             .border_color(colors.border)
             .child(
@@ -2017,7 +2037,7 @@ impl DatabaseView {
                     .pr_2()
                     .border_r_1()
                     .border_color(colors.border)
-                    .bg(colors.sunken)
+                    .bg(grid_bg)
                     .text_size(px(10.0))
                     .text_color(colors.fg_subtle)
                     .child("#"),
@@ -2032,7 +2052,7 @@ impl DatabaseView {
                     .px_3()
                     .border_r_1()
                     .border_color(colors.border)
-                    .bg(colors.sunken)
+                    .bg(grid_bg)
                     .text_size(text_xs)
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(colors.fg)
@@ -2041,7 +2061,7 @@ impl DatabaseView {
                     .text_ellipsis()
                     .child(column.clone())
             }))
-            .child(div().flex_1().min_w_0().h_full().bg(colors.sunken));
+            .child(div().flex_1().min_w_0().h_full().bg(grid_bg));
         let rows = rows.iter().enumerate().map(|(row_index, row)| {
             div()
                 .flex()
@@ -2060,7 +2080,7 @@ impl DatabaseView {
                         .border_r_1()
                         .border_b_1()
                         .border_color(colors.border)
-                        .when(row_index % 2 == 1, |cell| cell.bg(colors.sunken))
+                        .when(row_index % 2 == 1, |cell| cell.bg(grid_bg))
                         .text_size(px(10.0))
                         .text_color(colors.fg_subtle)
                         .child((row_index + 1).to_string()),
@@ -2076,7 +2096,7 @@ impl DatabaseView {
                         .border_r_1()
                         .border_b_1()
                         .border_color(colors.border)
-                        .when(row_index % 2 == 1, |cell| cell.bg(colors.sunken))
+                        .when(row_index % 2 == 1, |cell| cell.bg(grid_bg))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -2099,7 +2119,7 @@ impl DatabaseView {
                         .h_full()
                         .border_b_1()
                         .border_color(colors.border)
-                        .when(row_index % 2 == 1, |cell| cell.bg(colors.sunken)),
+                        .when(row_index % 2 == 1, |cell| cell.bg(grid_bg)),
                 )
         });
         let body = div()
@@ -2167,6 +2187,17 @@ impl DatabaseView {
     fn console_panel(&mut self, height: f32, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
+        let transparent = glass::translucent(cx);
+        let panel_bg = if transparent {
+            gpui::transparent_black()
+        } else {
+            colors.surface
+        };
+        let log_bg = if transparent {
+            gpui::transparent_black()
+        } else {
+            colors.sunken
+        };
         let mono = theme.mono_family.clone();
         let text_xs = theme.text_size(TextSize::Xs);
         let this = cx.entity();
@@ -2211,7 +2242,7 @@ impl DatabaseView {
             .gap_2()
             .border_b_1()
             .border_color(colors.border)
-            .bg(colors.surface)
+            .bg(panel_bg)
             .child(
                 Icon::new(IconName::Terminal)
                     .size(IconSize::Xs)
@@ -2264,7 +2295,7 @@ impl DatabaseView {
                 .flex_col()
                 .border_t_1()
                 .border_color(colors.border)
-                .bg(colors.surface)
+                .bg(panel_bg)
                 .child(header)
                 .into_any_element();
         }
@@ -2395,7 +2426,7 @@ impl DatabaseView {
                 .flex()
                 .flex_col()
                 .justify_end()
-                .bg(colors.sunken)
+                .bg(log_bg)
                 .px_4()
                 .pb_3()
                 .child(
@@ -2425,7 +2456,7 @@ impl DatabaseView {
                 .flex_col()
                 .overflow_y_scroll()
                 .track_scroll(&self.console_scroll)
-                .bg(colors.sunken)
+                .bg(log_bg)
                 .child(body)
                 .into_any_element()
         };
@@ -2451,7 +2482,7 @@ impl DatabaseView {
             .px_4()
             .pt_2()
             .pb_3()
-            .bg(colors.surface)
+            .bg(panel_bg)
             .child(
                 div()
                     .flex()
@@ -2498,7 +2529,7 @@ impl DatabaseView {
             .flex_col()
             .border_t_1()
             .border_color(colors.border)
-            .bg(colors.surface)
+            .bg(panel_bg)
             .child(header)
             .child(log)
             .child(composer)
