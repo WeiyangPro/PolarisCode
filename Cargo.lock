@@ -2411,6 +2411,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "ely-gpui-component",
+ "embed-resource",
  "env_logger",
  "gpui-pre",
  "gpui-pre-platform",

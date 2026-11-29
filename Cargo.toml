@@ -43,6 +43,10 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-cli
 [lints.clippy]
 all = { level = "warn", priority = -1 }
 
+[build-dependencies]
+# 把应用图标写入 Windows 可执行文件；GPUI 从模块资源 ID 1 读取窗口和任务栏图标。
+embed-resource = "3"
+
 [dev-dependencies]
 # 仅测试运行时生成临时 OpenSSH 私钥，产品不会生成密钥。
 rand = "0.10"
