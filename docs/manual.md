@@ -1,12 +1,12 @@
-# ElyCode 完整说明书
+# PolarisCode 完整说明书
 
 [返回项目首页](../README.md)
 
-> 这是 ElyCode 的详细文档。项目首页只保留产品预览、快速开始和核心能力，完整功能、配置、构建细节与已知限制都在这里。
+> 这是 PolarisCode 的详细文档。项目首页只保留产品预览、快速开始和核心能力，完整功能、配置、构建细节与已知限制都在这里。
 
-ElyCode 是一个使用 Rust 与 GPUI 编写的轻量代码 / 文本编辑器：一个主编辑窗口、固定活动栏、资源管理器与 Git 面板、一排标签页、一块代码编辑区，按需打开的设置/语法插件窗口，以及连上服务器后的独立远程工作窗口。界面与交互使用 **Ely-GPUI-Components**，编辑器核心使用 `CodeEditor`；窗口、主题与动效均在本机运行。
+PolarisCode 是一个使用 Rust 与 GPUI 编写的轻量代码 / 文本编辑器：一个主编辑窗口、固定活动栏、资源管理器与 Git 面板、一排标签页、一块代码编辑区，按需打开的设置/语法插件窗口，以及连上服务器后的独立远程工作窗口。界面与交互使用 **Ely-GPUI-Components**，编辑器核心使用 `CodeEditor`；窗口、主题与动效均在本机运行。
 
-> **状态**：**已在 Windows 10 Pro 19045 x64 上完成真实构建、单元测试与启动冒烟测试**。验证环境：Rust 1.100.0（`x86_64-pc-windows-msvc`）、Visual Studio 2022 Build Tools 17.14.45（MSVC 14.44 / Windows SDK 10.0.26100.0）。`cargo build` 通过，`cargo test` 79 项全部通过；启动冒烟测试成功创建 GPUI 窗口并完成 Direct3D 11.1 设备初始化。SSH/SFTP 通道已用 `test.rebex.net` 实测登录、列目录、打开远程文件、粘贴 SSH 私钥到应用密钥库以及性能面板错误提示；SQLite 数据库已实测连接、建表、表格编辑和 SQL 控制台；PostgreSQL/MySQL/ODBC 需要目标服务器与系统驱动验收；性能监视器的真实 Linux `/proc` 数据需要在实际 Linux 服务器上验收。LSP 客户端已实现，但本机未安装 `rust-analyzer` 组件，真实语言服务器的端到端交互尚未实测。`Cargo.lock` 已提交。
+> **状态**：**已在 Windows 10 Pro 19045 x64 上完成真实构建、单元测试与启动冒烟测试**。验证环境：Rust 1.100.0（`x86_64-pc-windows-msvc`）、Visual Studio 2022 Build Tools 17.14.45（MSVC 14.44 / Windows SDK 10.0.26100.0）。`cargo build` 通过，`cargo test` 80 项全部通过；启动冒烟测试成功创建 GPUI 窗口并完成 Direct3D 11.1 设备初始化。SSH/SFTP 通道已用 `test.rebex.net` 实测登录、列目录、打开远程文件、粘贴 SSH 私钥到应用密钥库以及性能面板错误提示；SQLite 数据库已实测连接、建表、表格编辑和 SQL 控制台；PostgreSQL/MySQL/ODBC 需要目标服务器与系统驱动验收；性能监视器的真实 Linux `/proc` 数据需要在实际 Linux 服务器上验收。LSP 客户端已实现，但本机未安装 `rust-analyzer` 组件，真实语言服务器的端到端交互尚未实测。`Cargo.lock` 已提交。
 
 **已验证环境**
 
@@ -19,7 +19,7 @@ ElyCode 是一个使用 Rust 与 GPUI 编写的轻量代码 / 文本编辑器：
 | Windows SDK | 10.0.26100.0 |
 | GPUI | `gpui-pre = 0.3.12` |
 | Ely 组件库 | rev `3a7f960b457b6c0d155264a97923f1e85062ad03` |
-| 测试 | `cargo test`：79 passed |
+| 测试 | `cargo test`：80 passed |
 | 冒烟测试 | 窗口启动、NVIDIA GTX 1060 / Direct3D 11.1 初始化成功 |
 | 数据库 | `sqlx 0.9.1`（SQLite bundled / PostgreSQL / MySQL）+ `odbc-api 30.1`（其他 SQL 驱动）；SQLite 已实测，远端数据库与 ODBC 需目标驱动 |
 | 终端修补 | `vendor/ely-terminal`：修补 Windows ConPTY 首帧 resize 丢失与终端点击聚焦 |
@@ -31,15 +31,15 @@ ElyCode 是一个使用 Rust 与 GPUI 编写的轻量代码 / 文本编辑器：
 ## 设计来源
 
 - **ELYTerminal**：自定义标题栏 + 客户区绘制的窗口按钮、固定活动栏 + 资源管理器 / 中间编辑区 / 底部状态栏的列布局、Git 面板与文件树 Git 标记、`motion` 的宽度动画参数、半透明面板 + 窗口模糊的“玻璃”方向、左侧分类 + 右侧分组的设置窗口、主题预览卡与自定义主题入口，以及 90ms smoothstep 光标滑动。
-- **FileTerm**（MIT，[St0ff3l/fileterm](https://github.com/St0ff3l/fileterm)）：SSH/SFTP 远程连接与服务器性能监视器的产品形态和交互参考——连接管理器、密钥管理、SFTP 文件列表、远程编辑器、终端/性能面板、CPU/内存/磁盘/网络/进程指标；ElyCode 用 Rust + GPUI 重新实现，没有嵌入它的 Tauri/React 代码。
+- **FileTerm**（MIT，[St0ff3l/fileterm](https://github.com/St0ff3l/fileterm)）：SSH/SFTP 远程连接与服务器性能监视器的产品形态和交互参考——连接管理器、密钥管理、SFTP 文件列表、远程编辑器、终端/性能面板、CPU/内存/磁盘/网络/进程指标；PolarisCode 用 Rust + GPUI 重新实现，没有嵌入它的 Tauri/React 代码。
 - **ElyOffice**：离线优先、无账户、无云服务的本地产品定位；MIT 许可；简洁的工具集合而不是重型 IDE。
-- **Ely-GPUI-Components**：几乎全部界面元素——`CodeEditor`、`EditorTabs`、`QuickOpen`、`CommandPalette`、`StatusBar`、`ResizeBorder`、`Backdrop`、按钮、图标、主题与动效常量。ElyCode 只在这些组件之上补齐文件层、文档模型和窗口编排。
+- **Ely-GPUI-Components**：几乎全部界面元素——`CodeEditor`、`EditorTabs`、`QuickOpen`、`CommandPalette`、`StatusBar`、`ResizeBorder`、`Backdrop`、按钮、图标、主题与动效常量。PolarisCode 只在这些组件之上补齐文件层、文档模型和窗口编排。
 
 ## 应用图标
 
-![ElyCode 应用图标](../assets/app-icon-512.png)
+![PolarisCode 应用图标](../assets/app-icon-512.png)
 
-图标采用折角纸、纯色块、白色内部图形、单个琥珀点缀和统一软阴影。靛蓝纸身里放一块白色直角编辑器面板：浅色标题条、三个窗口点、居中的 `</>`，括号使用靛蓝，斜杠使用琥珀黄；没有额外下划线。
+图标采用折角纸、纯色块和统一软阴影。纸面为淡灰色，折角更浅，内部是一块深色直角编辑器面板：深色标题条、三个窗口点、居中的浅色 `</>`；括号与斜杠保持白/浅灰层级，没有额外下划线。
 
 - `assets/app-icon.svg`：主源文件，带阴影，适合 32 px 以上。
 - `assets/app-icon-small.svg`：16 / 24 px 无阴影版本。
@@ -70,7 +70,7 @@ ElyCode 是一个使用 Rust 与 GPUI 编写的轻量代码 / 文本编辑器：
 | 远程设置 | 设置窗口第二个模块：连接保活、自动重连次数（不重连 / 有限 / 无限）与重试间隔秒；间隔在不重连时禁用 |
 | 数据库管理 | 活动栏第三个板块；连接列表按 SQLite / PostgreSQL / MySQL / ODBC 分组并可折叠；新建、编辑、删除连接；SQLite 单文件与本地/远端 SQL 连接 |
 | 数据库工作页 | 在原编辑器区域以标签页打开：左侧结构树带筛选和分组计数；主区“数据 / 结果”标签共用行号、固定表头和自适应列宽；表数据支持单元格编辑、新增/删除行；底部常驻 SQL 控制台，支持 Ctrl/Cmd+Enter、历史回填、耗时、清空与收起；表数据读取前 200 行 |
-| SSH 密钥 | 新建密钥时输入名称并粘贴私钥内容，支持 OpenSSH、PKCS#1/PKCS#8、PuTTY PPK；自动保存到本机密钥库（Windows 为 `%LOCALAPPDATA%\ElyCode\keys`），不要求选择目录；只保存元数据，不保存口令 |
+| SSH 密钥 | 新建密钥时输入名称并粘贴私钥内容，支持 OpenSSH、PKCS#1/PKCS#8、PuTTY PPK；自动保存到本机密钥库（Windows 为 `%LOCALAPPDATA%\PolarisCode\keys`），不要求选择目录；只保存元数据，不保存口令 |
 | 远程窗口 | 独立 GPUI 窗口：左侧 SFTP 文件列表与远端目录面包屑，右侧远程编辑器标签页，底部 240 px 的“终端 / 性能”dock；语法高亮直接复用本地 JSON 语法插件注册表 |
 | 性能监视器 | 远程窗口“性能”标签：CPU、内存、交换、磁盘、负载、运行时长、网络历史与进程前 4 名；可切换 1/5/15/30/60 秒采样、停止/启动和失败重试；完整指标依赖 Linux `/proc` |
 | SFTP | 列目录、打开文本文件、保存、新建文件夹、重命名、递归删除（符号链接只删链接本身）、上传、下载；文件行右键菜单；工具栏上传和系统文件拖入上传 |
@@ -100,7 +100,7 @@ ElyCode 是一个使用 Rust 与 GPUI 编写的轻量代码 / 文本编辑器：
 - 终端：`vendor/ely-terminal` 是 Ely 组件的本地补丁副本，用于 Windows ConPTY resize 竞态与点击聚焦修复；`Cargo.toml` 通过 `[patch]` 指向它。
 - SSH / SFTP：`russh`（关闭默认的 aws-lc-rs，改用 `ring`，避免 Windows 上额外的 NASM 构建依赖）与 `russh-sftp`，纯 Rust，不链接 libssh2；后台 Tokio 线程与 `async-channel`。
 - 应用图标：`embed-resource 3` 作为构建依赖，调用 Windows SDK 的 `rc.exe` 把 `assets/app-icon.ico` 编进可执行文件；找不到资源编译器时构建继续，但不会带自定义图标。
-- 密钥库：新建的私钥写在应用自己的目录里；Windows 使用 `%LOCALAPPDATA%\ElyCode\keys`，macOS/Linux 使用配置目录下的 `ElyCode/keys`。ElyCode 不再直接依赖 `rand`，只有测试用 dev-dependency 生成临时密钥；`russh` 自身仍会间接使用 `rand`。
+- 密钥库：新建的私钥写在应用自己的目录里；Windows 使用 `%LOCALAPPDATA%\PolarisCode\keys`，macOS/Linux 使用配置目录下的 `PolarisCode/keys`。PolarisCode 不再直接依赖 `rand`，只有测试用 dev-dependency 生成临时密钥；`russh` 自身仍会间接使用 `rand`。
 - 远程终端：调用系统 OpenSSH `ssh`。Windows 10 可在“设置 → 应用 → 可选功能”安装 OpenSSH 客户端（通常在 `C:\Windows\System32\OpenSSH\ssh.exe`），或使用 Git for Windows 自带的 `ssh.exe`；macOS / Linux 一般已自带。性能监视器本身走 russh 的 exec 通道，不需要系统 `ssh`。
 - 平台：Windows 10/11（主要开发目标）、macOS 11+、Linux x86_64
 
@@ -169,7 +169,7 @@ rustup component add rust-analyzer
 rust-analyzer --version
 ```
 
-安装后重新启动 ElyCode；打开 Rust 文件时状态栏会显示 `LSP 启动中`，握手完成后显示 `LSP 就绪`。也可以在设置里关闭语言服务器，或在命令面板执行“重启语言服务器”。未安装时编辑器会退回本地单词补全和启发式符号索引，不影响正常编辑。
+安装后重新启动 PolarisCode；打开 Rust 文件时状态栏会显示 `LSP 启动中`，握手完成后显示 `LSP 就绪`。也可以在设置里关闭语言服务器，或在命令面板执行“重启语言服务器”。未安装时编辑器会退回本地单词补全和启发式符号索引，不影响正常编辑。
 
 ### 4. 运行
 
@@ -188,20 +188,20 @@ cargo run -- C:\Projects\SomeProject\src\main.rs
 
 ```bash
 cargo build --release
-# Windows 产物：target\release\elycode.exe
-# macOS / Linux 产物：target/release/elycode
+# Windows 产物：target\release\polariscode.exe
+# macOS / Linux 产物：target/release/polariscode
 ```
 
 发布版 Windows 不会弹出控制台；需要日志时用调试构建，或设置环境变量：
 
 ```bash
-set RUST_LOG=elycode=debug,ely_gpui_component=info
+set RUST_LOG=polariscode=debug,ely_gpui_component=info
 ```
 
 ### 5. 测试与检查
 
 ```bash
-cargo test          # 纯逻辑测试：文件读取、搜索、符号、Git、语法插件、主题、设置、密钥库与性能采集解析（当前 79 项）
+cargo test          # 纯逻辑测试：文件读取、搜索、符号、Git、语法插件、主题、设置、密钥库与性能采集解析（当前 80 项）
 cargo fmt --check   # 格式
 cargo clippy --all-targets
 ```
@@ -275,7 +275,7 @@ cargo clippy --all-targets
 活动栏第二个板块是“远程连接”。选中后，资源管理器区域变成连接管理器，顶部有 **连接 / 密钥** 两个标签页：
 
 - **连接**：列出已保存的服务器记录；每条显示名称、`用户@主机` 和认证方式。行尾有测试、编辑、删除按钮。点击行本身会连接服务器；密码连接先弹出密码框，加密私钥先弹出口令框，然后打开一个独立的远程窗口。顶部的“新建连接”打开表单：名称、服务器、用户名、端口、认证方式、私钥、远端初始目录。表单内的“测试连接”可以临时输入密码或口令来验证 SSH 登录，不要求先保存；测试用的密码/口令只留在输入框对应的内存状态里，关闭表单即丢弃。
-- **密钥**：点击“新建密钥”后输入密钥名称，并粘贴私钥内容。支持 OpenSSH、PKCS#1/PKCS#8 和 PuTTY PPK。ElyCode 会校验格式、去掉 BOM/CRLF 前导垃圾并规范化，然后按原格式自动保存到应用自己的密钥库；不需要用户选择目录，也不会生成 `.pub` 文件。Windows 路径为 `%LOCALAPPDATA%\ElyCode\keys`，Unix 上目录权限尝试设为 0700、文件 0600。支持带口令与不带口令的私钥；DSA、SSH2、FIDO/安全密钥、证书和公钥仍会被拒绝并给出提示。设置文件只保存名称、路径、算法、SHA256 指纹、是否加密、cipher、KDF 轮数与创建时间，不保存私钥正文或口令。被连接引用的密钥不能删除；由 ElyCode 管理的密钥在删除前会确认，并在确认后同时删除密钥库文件。
+- **密钥**：点击“新建密钥”后输入密钥名称，并粘贴私钥内容。支持 OpenSSH、PKCS#1/PKCS#8 和 PuTTY PPK。PolarisCode 会校验格式、去掉 BOM/CRLF 前导垃圾并规范化，然后按原格式自动保存到应用自己的密钥库；不需要用户选择目录，也不会生成 `.pub` 文件。Windows 路径为 `%LOCALAPPDATA%\PolarisCode\keys`，Unix 上目录权限尝试设为 0700、文件 0600。支持带口令与不带口令的私钥；DSA、SSH2、FIDO/安全密钥、证书和公钥仍会被拒绝并给出提示。设置文件只保存名称、路径、算法、SHA256 指纹、是否加密、cipher、KDF 轮数与创建时间，不保存私钥正文或口令。被连接引用的密钥不能删除；由 PolarisCode 管理的密钥在删除前会确认，并在确认后同时删除密钥库文件。
 - **密钥表单与连接表单**：从连接表单点击“新建密钥…”会暂存当前连接草稿；保存密钥后自动回到连接表单并选中新密钥，取消则原样恢复连接名称、服务器、端口等字段。
 
 远程窗口沿用 FileTerm 的布局方向：
@@ -294,7 +294,7 @@ cargo clippy --all-targets
 
 安全与认证：
 
-- 密码和私钥口令**不写入设置文件**，也不写入日志；它们只在 GPUI 内存中的一次连接/测试期间存在。ElyCode 目前没有接系统钥匙串。私钥正文只写入应用密钥库文件，不写进 `settings.json`。
+- 密码和私钥口令**不写入设置文件**，也不写入日志；它们只在 GPUI 内存中的一次连接/测试期间存在。PolarisCode 目前没有接系统钥匙串。私钥正文只写入应用密钥库文件，不写进 `settings.json`。
 - 每次连接前会读取磁盘上的私钥文件判断是否加密，并校验它与密钥记录中的 SHA256 指纹是否一致，避免旧元数据或文件被替换导致用错密钥。开放格式中的带口令私钥无法在不解锁时读取指纹，因此记录中可能留空，连接时再按口令解析。加密 OpenSSH 私钥通过 `PrivateKey::is_encrypted()`/`KeyIsEncrypted` 判断；OpenSSH、PKCS#8、PKCS#5 与 PPK 带口令时都会先按口令解析，确实需要口令才弹框。
 - 主机密钥使用 `~/.ssh/known_hosts`（Windows 优先 `HOME`，其次 `USERPROFILE`）：未知主机按 accept-new 记录，已记录但发生变化的主机密钥会被拒绝。
 - SFTP 通道使用 russh/russh-sftp，远程终端使用系统 `ssh`，两者是独立的 SSH 连接。因此密码或加密私钥口令可能被输入两次：一次给 SFTP，一次由终端里的 `ssh` 再询问。终端也不会自动进入连接的“远端初始目录”，它会落在服务器的登录 Home。
@@ -306,7 +306,7 @@ cargo clippy --all-targets
 
 活动栏第三个板块是“数据库管理”。连接记录按 **SQLite 文件 / PostgreSQL / MySQL / ODBC** 分组显示在可折叠区中，可以新建、编辑和删除；点击记录即连接，并在原编辑器区域打开数据库标签页。
 
-- **引擎**：SQLite 单文件由 bundled SQLite 直接打开，不要求外部服务；PostgreSQL 与 MySQL 使用 SQLx 原生驱动；其他 SQL 数据库（SQL Server、Oracle、DB2 等）通过系统 ODBC 驱动接入。ODBC 需要用户在系统中安装对应驱动，ElyCode 不负责安装。
+- **引擎**：SQLite 单文件由 bundled SQLite 直接打开，不要求外部服务；PostgreSQL 与 MySQL 使用 SQLx 原生驱动；其他 SQL 数据库（SQL Server、Oracle、DB2 等）通过系统 ODBC 驱动接入。ODBC 需要用户在系统中安装对应驱动，PolarisCode 不负责安装。
 - **连接信息**：保存名称、主机、端口、数据库、用户名、SQLite 文件路径或 ODBC 连接字符串。密码不写入设置文件，只在本次运行的内存中缓存；ODBC 连接字符串明确拒绝保存 PWD= / Password=，连接时再询问。
 - **数据库标签页**：左侧是 catalog/schema/table/view 结构树，可按表名筛选，分组显示数量；主区用“数据 / 结果”切换表数据与查询结果。表格统一显示行号、按样本估算列宽，并把表头固定在滚动区域上方；点击单元格后可在底部编辑条查看完整值并写回；新增行、删除行要求表有主键，删除需要再次确认，视图与无主键表只读，未修改的值不会写回。
 - **SQL 控制台**：常驻页面下方的终端式 dock，包含执行记录、耗时、多行 SQL 输入和运行按钮。Ctrl/Cmd+Enter 执行，点击历史记录可把 SQL 回填到输入框；查询成功自动切到“结果”，写操作没有结果集时显示执行成功状态，错误会同时留在控制台和结果页。控制台可收起，高度随窗口高度收缩；在较小窗口中默认收起，避免挤压数据表。
@@ -351,9 +351,11 @@ cargo clippy --all-targets
 
 切换主题、玻璃、侧栏或字号后，设置会写入：
 
-- Windows：`%APPDATA%\ElyCode\settings.json`
-- macOS：`~/Library/Application Support/ElyCode/settings.json`
-- Linux：`$XDG_CONFIG_HOME/ElyCode/settings.json`（或 `~/.config/ElyCode/settings.json`）
+- Windows：`%APPDATA%\PolarisCode\settings.json`
+- macOS：`~/Library/Application Support/PolarisCode/settings.json`
+- Linux：`$XDG_CONFIG_HOME/PolarisCode/settings.json`（或 `~/.config/PolarisCode/settings.json`）
+
+从旧 ElyCode 版本升级时，首次启动会把旧配置目录和密钥库复制到 PolarisCode 对应目录，并改写设置里的密钥绝对路径；旧目录保留作为备份，不会覆盖已有新设置。
 
 字段（新字段在旧设置文件里缺省时会自动取默认值）：
 
@@ -384,7 +386,7 @@ cargo clippy --all-targets
     {
       "id": "key-example",
       "name": "deploy",
-      "path": "C:\\Users\\Administrator\\AppData\\Local\\ElyCode\\keys\\key-example.key",
+      "path": "C:\\Users\\Administrator\\AppData\\Local\\PolarisCode\\keys\\key-example.key",
       "algorithm": "ssh-ed25519",
       "fingerprint": "SHA256:…",
       "encrypted": false,
@@ -509,8 +511,8 @@ vendor/ely-terminal/        Ely 终端的本地补丁副本（ConPTY resize / �
 
 ## 主题来源与许可
 
-预设主题文件来自 [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) 配色集合，按 MIT 许可随仓库放在 `assets/themes/`；许可证全文在 `assets/themes/LICENSE`。ElyCode 只读取这些 `key = value` 颜色文件，并把颜色映射到 Ely `Palette`、语法色和界面 token。
+预设主题文件来自 [iTerm2-Color-Schemes](https://github.com/mbadolato/iTerm2-Color-Schemes) 配色集合，按 MIT 许可随仓库放在 `assets/themes/`；许可证全文在 `assets/themes/LICENSE`。PolarisCode 只读取这些 `key = value` 颜色文件，并把颜色映射到 Ely `Palette`、语法色和界面 token。
 
 ## 许可
 
-MIT。Ely GPUI Component、GPUI 及其图标、字体沿用各自的上游许可证；主题配色沿用 iTerm2-Color-Schemes 与各主题作者的许可。远程连接的产品交互参考了 MIT 许可的 [FileTerm](https://github.com/St0ff3l/fileterm)，ElyCode 未包含其源代码或前端资源。
+MIT。Ely GPUI Component、GPUI 及其图标、字体沿用各自的上游许可证；主题配色沿用 iTerm2-Color-Schemes 与各主题作者的许可。远程连接的产品交互参考了 MIT 许可的 [FileTerm](https://github.com/St0ff3l/fileterm)，PolarisCode 未包含其源代码或前端资源。

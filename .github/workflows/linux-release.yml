@@ -5,9 +5,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "要构建的 tag，例如 v1.0.2"
+        description: "要构建的 tag，例如 v1.0.3"
         required: true
-        default: "v1.0.2"
+        default: "v1.0.3"
 
 permissions:
   contents: read
@@ -46,14 +46,14 @@ jobs:
         run: |
           set -eux
           version="${{ inputs.version }}"
-          name="ElyCode-${version}-linux-x86_64"
+          name="PolarisCode-${version}-linux-x86_64"
           mkdir -p "dist/${name}"
-          cp target/release/elycode "dist/${name}/elycode"
+          cp target/release/polariscode "dist/${name}/polariscode"
           cp LICENSE "dist/${name}/LICENSE"
           printf '%s\n' \
-            "ElyCode ${version} - Linux x86_64" \
+            "PolarisCode ${version} - Linux x86_64" \
             "" \
-            "运行：./elycode" \
+            "运行：./polariscode" \
             "" \
             "要求：带 Wayland 或 X11 的 x86_64 Linux 桌面。" \
             "Git 面板需要系统已安装 git；远程终端需要系统 OpenSSH ssh。" \
@@ -65,5 +65,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-x86_64
-          path: ElyCode-*-linux-x86_64.tar.gz
+          path: PolarisCode-*-linux-x86_64.tar.gz
           if-no-files-found: error

@@ -1,13 +1,8 @@
-# ElyCode 贡献指南
+# PolarisCode 贡献指南
 
 ## 提交规范
 
- ElyCode 的提交信息以 ELY-OPEN-SOURCE 现有项目为参考：
-
-- **ELYTerminal** 用 `T<任务号>: <摘要>` 记录一个可验收的任务。
-- **Ely-GPUI-Components** 用 `<模块>: <摘要>` 记录一个模块内的改动。
-
-ElyCode 统一采用下面的格式。**提交摘要、正文、代码注释、日志、调试信息和用户可见文案都使用中文**；Rust 标识符、crate 名、协议名、命令和专有名词保持原文。
+PolarisCode 统一采用下面的提交格式。**提交摘要、正文、代码注释、日志、调试信息和用户可见文案都使用中文**；Rust 标识符、crate 名、协议名、命令和专有名词保持原文。
 
 ### 格式
 
@@ -62,7 +57,7 @@ T123: <中文摘要>
 标签页: 支持拖拽重排、固定与预览
 
 为什么：
-- ELY 的 EditorTabs 已经提供 on_reorder/on_pin/preview，但 ElyCode 还没有接线；
+- ELY 的 EditorTabs 已经提供 on_reorder/on_pin/preview，但 PolarisCode 还没有接线；
 - 单次点击打开文件时，不应无限堆积临时标签。
 
 做了什么：

@@ -116,7 +116,7 @@ impl Session {
             .unwrap_or_else(|| "workspace".to_string());
         let params = json!({
             "processId": std::process::id(),
-            "clientInfo": { "name": "ElyCode", "version": env!("CARGO_PKG_VERSION") },
+            "clientInfo": { "name": "PolarisCode", "version": env!("CARGO_PKG_VERSION") },
             "rootUri": root_uri,
             "workspaceFolders": [{ "uri": root_uri, "name": name }],
             "capabilities": {

@@ -377,7 +377,7 @@ pub fn spawn(
     let (event_tx, event_rx) = async_channel::unbounded();
     let odbc = connection.engine == DatabaseEngine::Odbc;
     thread::Builder::new()
-        .name("elycode-database".to_string())
+        .name("polariscode-database".to_string())
         .spawn(move || {
             if odbc {
                 run_odbc_worker(connection, secret, request_rx, event_tx);
@@ -1352,7 +1352,7 @@ mod tests {
     #[test]
     fn sqlite_schema_and_rows_round_trip() {
         let path =
-            std::env::temp_dir().join(format!("elycode-db-test-{}.sqlite", std::process::id()));
+            std::env::temp_dir().join(format!("polariscode-db-test-{}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let connection = DatabaseConnection {
             engine: DatabaseEngine::Sqlite,

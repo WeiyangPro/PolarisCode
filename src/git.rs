@@ -490,7 +490,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .expect("clock")
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("elycode-git-{}-{stamp}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("polariscode-git-{}-{stamp}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("repo folder");
         let git = |args: &[&str]| {
             let done = Command::new("git")
@@ -501,7 +502,7 @@ mod tests {
             assert!(done.success(), "git {args:?} failed");
         };
         git(&["init", "-q", "-b", "main"]);
-        git(&["config", "user.name", "ElyCode Test"]);
+        git(&["config", "user.name", "PolarisCode Test"]);
         git(&["config", "user.email", "test@example.invalid"]);
         git(&["config", "core.autocrlf", "false"]);
         std::fs::write(dir.join("a.txt"), "one\n").expect("a file");

@@ -154,7 +154,7 @@ pub struct RemoteKey {
     /// bcrypt KDF 轮数。
     #[serde(default)]
     pub kdf_rounds: Option<u32>,
-    /// 是否由 ElyCode 写入自己的密钥库；旧设置中的记录默认 false。
+    /// 是否由 PolarisCode 写入自己的密钥库；旧设置中的记录默认 false。
     #[serde(default)]
     pub managed: bool,
     /// 创建时间，Unix 秒。
@@ -745,7 +745,7 @@ impl RemoteSession {
         let (request_tx, request_rx) = async_channel::unbounded();
         let (event_tx, event_rx) = async_channel::unbounded();
         std::thread::Builder::new()
-            .name("elycode-remote".to_string())
+            .name("polariscode-remote".to_string())
             .spawn(move || {
                 let runtime = match tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -849,7 +849,7 @@ pub fn probe_async(
 ) -> Result<Receiver<Result<String, String>>, String> {
     let (sender, receiver) = async_channel::bounded(1);
     std::thread::Builder::new()
-        .name("elycode-remote-probe".to_string())
+        .name("polariscode-remote-probe".to_string())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1675,8 +1675,10 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("elycode-key-{}-{name}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "polariscode-key-{}-{name}-{nanos}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }

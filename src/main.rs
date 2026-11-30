@@ -27,7 +27,7 @@ use gpui::{
     WindowDecorations, WindowOptions, px, size,
 };
 
-use app::{APP_ID, ElyCodeApp, TITLE};
+use app::{APP_ID, PolarisCodeApp, TITLE};
 
 /// 窗口后端。Linux 上优先请求 Wayland，其次是 X11。
 #[cfg(target_os = "linux")]
@@ -43,7 +43,7 @@ fn application() -> gpui::Application {
 
 fn main() {
     env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("elycode=info,ely_gpui_component=warn"),
+        env_logger::Env::default().default_filter_or("polariscode=info,ely_gpui_component=warn"),
     )
     .init();
 
@@ -52,8 +52,8 @@ fn main() {
         let text = arg.to_string_lossy();
         if text.as_ref() == "-h" || text.as_ref() == "--help" {
             println!(
-                "ElyCode — 安静、快速的代码与文本编辑器。\n\n\
-                 用法：elycode [路径]\n\n\
+                "PolarisCode — 安静、快速的代码与文本编辑器。\n\n\
+                 用法：polariscode [路径]\n\n\
                  路径可以是文件夹，也可以是文件夹里的某个文件。"
             );
             return;
@@ -130,7 +130,7 @@ fn main() {
         ely_gpui_component::init(cx).expect("Ely failed to start");
         // Ely 内置组件（查找框、命令面板、编辑器输入框等）默认使用简体中文。
         cx.set_global(ely_gpui_component::i18n::I18n::new("zh-CN"));
-        ElyCodeApp::bind_keys(cx);
+        PolarisCodeApp::bind_keys(cx);
         cx.set_app_identity(APP_ID, TITLE);
 
         let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
@@ -150,7 +150,7 @@ fn main() {
         let opened = cx.open_window(options, |window, cx| {
             window.set_app_id(APP_ID);
             cx.new(|cx| {
-                ElyCodeApp::new(
+                PolarisCodeApp::new(
                     window,
                     cx,
                     settings,
@@ -163,7 +163,7 @@ fn main() {
         let window = match opened {
             Ok(window) => window,
             Err(error) => {
-                log::error!("应用：ElyCode 窗口未能打开：{error:#}");
+                log::error!("应用：PolarisCode 窗口未能打开：{error:#}");
                 std::process::exit(1);
             }
         };

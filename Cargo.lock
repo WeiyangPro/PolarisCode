@@ -2405,32 +2405,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "elycode"
-version = "1.0.2"
-dependencies = [
- "anyhow",
- "async-channel",
- "ely-gpui-component",
- "embed-resource",
- "env_logger",
- "gpui-pre",
- "gpui-pre-platform",
- "jiff 0.2.46",
- "log",
- "odbc-api",
- "percent-encoding",
- "rand 0.10.4",
- "regex",
- "russh",
- "russh-sftp",
- "serde",
- "serde_json",
- "sqlx",
- "tokio",
- "trash",
-]
-
-[[package]]
 name = "embed-resource"
 version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6001,6 +5975,32 @@ dependencies = [
  "fdeflate",
  "flate2",
  "miniz_oxide 0.8.9",
+]
+
+[[package]]
+name = "polariscode"
+version = "1.0.3"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "ely-gpui-component",
+ "embed-resource",
+ "env_logger",
+ "gpui-pre",
+ "gpui-pre-platform",
+ "jiff 0.2.46",
+ "log",
+ "odbc-api",
+ "percent-encoding",
+ "rand 0.10.4",
+ "regex",
+ "russh",
+ "russh-sftp",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "trash",
 ]
 
 [[package]]

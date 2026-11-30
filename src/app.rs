@@ -1,4 +1,4 @@
-//! ElyCode 的窗口：资源管理器、文档、编辑器标签页，以及
+//! PolarisCode 的窗口：资源管理器、文档、编辑器标签页，以及
 //! 将它们组织在一起的各个浮层。窗口外壳和编辑器界面来自
 //! Ely GPUI Component；文件操作则仅使用 `std`。
 
@@ -71,14 +71,14 @@ use crate::{
 };
 
 /// 应用标识，由 macOS 应用包和 Linux 桌面入口共用。
-pub const APP_ID: &str = "com.elycode.editor";
+pub const APP_ID: &str = "com.polariscode.editor";
 
 /// 窗口标题。
-pub const TITLE: &str = "ElyCode";
+pub const TITLE: &str = "PolarisCode";
 /// 设置窗口的原生标题，也用来区分两个窗口的渲染分支。
-const SETTINGS_TITLE: &str = "ElyCode 设置";
+const SETTINGS_TITLE: &str = "PolarisCode 设置";
 /// 语法插件窗口的原生标题。
-const SYNTAX_TITLE: &str = "ElyCode 语法插件";
+const SYNTAX_TITLE: &str = "PolarisCode 语法插件";
 
 /// 哪个窗口 id 是独立的设置窗口；主窗口与设置窗口共用同一个 App 实体。
 struct SettingsWindowMarker(WindowId);
@@ -89,7 +89,7 @@ impl gpui::Global for SettingsWindowMarker {}
 struct SyntaxWindowMarker(WindowId);
 
 /// 全局动作（例如 Ctrl+Q）需要找到主 App 实体来检查活动状态。
-struct AppEntity(WeakEntity<ElyCodeApp>);
+struct AppEntity(WeakEntity<PolarisCodeApp>);
 
 impl gpui::Global for SyntaxWindowMarker {}
 
@@ -103,7 +103,7 @@ struct ExplorerResizeDrag;
 const ACTIVITY_RAIL_WIDTH: f32 = 48.0;
 
 /// 编辑器自身快捷键所处的按键上下文。
-const CONTEXT: &str = "ElyCode";
+const CONTEXT: &str = "PolarisCode";
 
 /// 通知在状态栏中停留的时长。
 const NOTICE: Duration = Duration::from_secs(5);
@@ -111,7 +111,7 @@ const NOTICE: Duration = Duration::from_secs(5);
 const CARET_GLIDE_MS: u64 = 90;
 
 actions!(
-    elycode,
+    polariscode,
     [
         SaveFile,
         SaveFileAs,
@@ -648,7 +648,7 @@ struct Width {
 }
 
 /// 窗口所显示的内容及其包含的文件。
-pub struct ElyCodeApp {
+pub struct PolarisCodeApp {
     focus: FocusHandle,
     settings: Settings,
     workspace: Option<PathBuf>,
@@ -757,7 +757,7 @@ pub struct ElyCodeApp {
     _appearance: Subscription,
 }
 
-impl ElyCodeApp {
+impl PolarisCodeApp {
     /// 窗口内容，可选择基于 `workspace`，并可选显示
     /// `initial_file`。
     pub fn new(
@@ -2905,7 +2905,7 @@ impl ElyCodeApp {
         }
         Some(
             img(path)
-                .id("elycode-wallpaper")
+                .id("polariscode-wallpaper")
                 .absolute()
                 .top_0()
                 .left_0()
@@ -5101,7 +5101,7 @@ impl ElyCodeApp {
                 div()
                     .text_size(text_sm)
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("ElyCode"),
+                    .child("PolarisCode"),
             )
             .child(
                 div()
@@ -8928,7 +8928,7 @@ impl ElyCodeApp {
                     .text_size(theme.text_size(TextSize::Xxl))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors.fg)
-                    .child("ElyCode"),
+                    .child("PolarisCode"),
             )
             .child(
                 div()
@@ -9188,7 +9188,7 @@ impl ElyCodeApp {
                 div()
                     .text_size(theme.text_size(TextSize::Lg))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("关闭 ElyCode？"),
+                    .child("关闭 PolarisCode？"),
             )
             .child(
                 div()
@@ -9445,7 +9445,7 @@ impl ElyCodeApp {
         )
         .group(
             "应用",
-            [Command::new("app.quit", "退出 ElyCode")
+            [Command::new("app.quit", "退出 PolarisCode")
                 .icon(IconName::LogOut)
                 .keys(if mac {
                     SharedString::from("cmd-q")
@@ -11887,7 +11887,7 @@ impl ElyCodeApp {
     }
 }
 
-impl Render for ElyCodeApp {
+impl Render for PolarisCodeApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let settings_window = cx
             .try_global::<SettingsWindowMarker>()
@@ -12028,7 +12028,7 @@ impl Render for ElyCodeApp {
         let wallpaper = self.wallpaper();
 
         div()
-            .id("elycode-root")
+            .id("polariscode-root")
             .relative()
             .size_full()
             .key_context(CONTEXT)
@@ -12471,7 +12471,7 @@ fn theme_ui_preview(palette: &Palette) -> AnyElement {
                         .items_center()
                         .gap_1()
                         .child(div().size(px(5.0)).rounded_full().bg(palette.accent))
-                        .child(label("ElyCode", palette.fg, 9.0)),
+                        .child(label("PolarisCode", palette.fg, 9.0)),
                 )
                 .child(div().flex().gap_1().children(
                     (0..3).map(|_| div().size(px(4.0)).rounded_full().bg(palette.fg_subtle)),

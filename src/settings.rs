@@ -1,4 +1,4 @@
-//! ElyCode 在多次运行之间保留的内容：主题、玻璃效果、最近项目
+//! PolarisCode 在多次运行之间保留的内容：主题、玻璃效果、最近项目
 //! 以及上次关闭时的编辑会话。
 
 use std::path::PathBuf;
@@ -198,16 +198,16 @@ fn default_remote_reconnect_interval() -> u64 {
     5
 }
 
-/// 当前平台的 ElyCode 配置目录。
+/// 当前平台的 PolarisCode 配置目录。
 ///
-/// Windows 使用 `%APPDATA%\ElyCode`，macOS 使用
-/// `~/Library/Application Support/ElyCode`，其他系统使用
-/// `$XDG_CONFIG_HOME/ElyCode` 或 `~/.config/ElyCode`。
-pub fn config_dir() -> Option<PathBuf> {
+/// Windows 使用 `%APPDATA%\PolarisCode`，macOS 使用
+/// `~/Library/Application Support/PolarisCode`，其他系统使用
+/// `$XDG_CONFIG_HOME/PolarisCode` 或 `~/.config/PolarisCode`。
+fn app_data_base() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
-    let base = if cfg!(target_os = "windows") {
+    if cfg!(target_os = "windows") {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
         home.map(|home| home.join("Library").join("Application Support"))
@@ -215,8 +215,16 @@ pub fn config_dir() -> Option<PathBuf> {
         std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| home.map(|home| home.join(".config")))
-    }?;
-    Some(base.join("ElyCode"))
+    }
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    app_data_base().map(|base| base.join("PolarisCode"))
+}
+
+/// 旧版应用目录，只用于把已有设置和密钥无损迁移到新名字。
+fn legacy_config_dir() -> Option<PathBuf> {
+    app_data_base().map(|base| base.join("ElyCode"))
 }
 
 /// 设置文件所在的位置（前提是平台指定了配置文件夹）。
@@ -224,7 +232,11 @@ pub fn config_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("settings.json"))
 }
 
-/// ElyCode 自己的 SSH 私钥库目录。
+fn legacy_config_path() -> Option<PathBuf> {
+    legacy_config_dir().map(|dir| dir.join("settings.json"))
+}
+
+/// PolarisCode 自己的 SSH 私钥库目录。
 ///
 /// Windows 优先放在 `%LOCALAPPDATA%`，避免漫游配置把私钥同步到域服务器；
 /// 其他平台跟随配置目录。
@@ -232,10 +244,86 @@ pub fn keys_dir() -> Option<PathBuf> {
     if cfg!(target_os = "windows") {
         std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
-            .map(|base| base.join("ElyCode").join("keys"))
+            .map(|base| base.join("PolarisCode").join("keys"))
             .or_else(|| config_dir().map(|dir| dir.join("keys")))
     } else {
         config_dir().map(|dir| dir.join("keys"))
+    }
+}
+
+fn legacy_keys_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "windows") {
+        std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|base| base.join("ElyCode").join("keys"))
+            .or_else(|| legacy_config_dir().map(|dir| dir.join("keys")))
+    } else {
+        legacy_config_dir().map(|dir| dir.join("keys"))
+    }
+}
+
+/// 将旧目录的私钥复制到新密钥库，并把设置里的绝对路径改到新位置。
+///
+/// 旧目录保留不动，作为回退和备份；只有全部文件都复制成功时才改写路径，
+/// 避免出现设置指向一个不存在的密钥。
+fn migrate_legacy_keys(settings: &mut Settings) {
+    let (Some(old), Some(new)) = (legacy_keys_dir(), keys_dir()) else {
+        return;
+    };
+    if !old.is_dir() {
+        return;
+    }
+    if let Err(error) = std::fs::create_dir_all(&new) {
+        log::warn!("设置：无法创建新密钥库 {}：{error}", new.display());
+        return;
+    }
+    let mut copied = true;
+    match std::fs::read_dir(&old) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let source = entry.path();
+                if !source.is_file() {
+                    continue;
+                }
+                let Some(name) = source.file_name() else {
+                    continue;
+                };
+                let target = new.join(name);
+                if target.exists() {
+                    continue;
+                }
+                if let Err(error) = std::fs::copy(&source, &target) {
+                    log::warn!("设置：迁移密钥 {} 失败：{error}", source.display());
+                    copied = false;
+                }
+            }
+        }
+        Err(error) => {
+            log::warn!("设置：无法读取旧密钥库 {}：{error}", old.display());
+            copied = false;
+        }
+    }
+    if !copied {
+        return;
+    }
+    for key in &mut settings.remote_keys {
+        key.path = rewrite_key_path(&key.path, &old, &new);
+    }
+    log::info!("设置：已把旧密钥库迁移到 {}", new.display());
+}
+
+/// 把旧密钥目录前缀替换成新目录，保留其余文件名。
+fn rewrite_key_path(path: &str, old: &std::path::Path, new: &std::path::Path) -> String {
+    let normalized = path.replace('\\', "/");
+    let old = old.to_string_lossy().replace('\\', "/");
+    let new = new.to_string_lossy().replace('\\', "/");
+    if normalized
+        .get(..old.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&old))
+    {
+        format!("{new}{}", &normalized[old.len()..])
+    } else {
+        path.to_string()
     }
 }
 
@@ -356,10 +444,22 @@ pub fn load() -> Settings {
     let Some(path) = config_path() else {
         return Settings::default();
     };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
+    let (text, legacy) = match std::fs::read_to_string(&path) {
+        Ok(text) => (text, false),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Settings::default();
+            let Some(old) = legacy_config_path() else {
+                return Settings::default();
+            };
+            match std::fs::read_to_string(&old) {
+                Ok(text) => (text, true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Settings::default();
+                }
+                Err(error) => {
+                    log::error!("设置：{} 无法读取：{error}", old.display());
+                    return Settings::default();
+                }
+            }
         }
         Err(error) => {
             log::error!("设置：{} 无法读取：{error}", path.display());
@@ -371,10 +471,18 @@ pub fn load() -> Settings {
     match serde_json::from_str::<Settings>(text) {
         Ok(mut settings) => {
             settings.normalize();
+            if legacy {
+                migrate_legacy_keys(&mut settings);
+                save(&settings);
+                log::info!("设置：已把旧设置迁移到 {}", path.display());
+            }
             settings
         }
         Err(error) => {
-            log::error!("设置：{} 不是 ElyCode 写出的 JSON：{error}", path.display());
+            log::error!(
+                "设置：{} 不是 PolarisCode 写出的 JSON：{error}",
+                path.display()
+            );
             Settings::default()
         }
     }
@@ -406,11 +514,31 @@ pub fn save(settings: &Settings) {
 
 #[cfg(test)]
 mod tests {
-    use super::{EXPLORER_MAX_PX, EditorSession, RecentProject, Settings, StartupMode};
+    use super::{
+        EXPLORER_MAX_PX, EditorSession, RecentProject, Settings, StartupMode, rewrite_key_path,
+    };
     use crate::{
         database::{DatabaseConnection, DatabaseEngine},
         remote::{RemoteAuth, RemoteConnection, RemoteKey},
     };
+
+    #[test]
+    fn legacy_key_paths_move_to_the_new_store() {
+        let old = std::path::Path::new("C:/Users/me/AppData/Local/ElyCode/keys");
+        let new = std::path::Path::new("C:/Users/me/AppData/Local/PolarisCode/keys");
+        assert_eq!(
+            rewrite_key_path(
+                "C:\\Users\\me\\AppData\\Local\\ElyCode\\keys\\id.key",
+                old,
+                new
+            ),
+            "C:/Users/me/AppData/Local/PolarisCode/keys/id.key"
+        );
+        assert_eq!(
+            rewrite_key_path("D:\\elsewhere\\id.key", old, new),
+            "D:\\elsewhere\\id.key"
+        );
+    }
 
     #[test]
     fn defaults_are_a_dark_ely_theme_with_glass_and_no_folder() {

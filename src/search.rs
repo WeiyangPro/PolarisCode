@@ -103,7 +103,7 @@ mod tests {
 
     fn scratch(name: &str) -> PathBuf {
         let path =
-            std::env::temp_dir().join(format!("elycode-search-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("polariscode-search-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("创建临时目录");
         path

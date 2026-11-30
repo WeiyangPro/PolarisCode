@@ -296,7 +296,7 @@ mod tests {
     use super::{FileTree, read_text, relative_path, scan_files};
 
     fn scratch(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("elycode-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("polariscode-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("a scratch folder");
         path

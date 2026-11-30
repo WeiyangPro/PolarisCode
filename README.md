@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/readme/hero.png" alt="ElyCode 代码与文本编辑器" width="100%">
+<img src="docs/readme/hero.png" alt="PolarisCode 代码与文本编辑器" width="100%">
 
 <br>
 
@@ -12,7 +12,7 @@ Rust + GPUI · 本地优先 · MIT
 <a href="#快速开始"><img src="https://img.shields.io/badge/Rust-1.98%2B-000000?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.98+"></a>
 <a href="https://github.com/zed-industries/zed"><img src="https://img.shields.io/badge/GPUI-0.3.12-4C58D8?style=for-the-badge" alt="GPUI 0.3.12"></a>
 <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D4?style=for-the-badge&logo=windows&logoColor=white" alt="Windows 10 / 11">
-<a href="#构建与验证"><img src="https://img.shields.io/badge/Tests-79%20passed-2EA44F?style=for-the-badge" alt="79 tests passed"></a>
+<a href="#构建与验证"><img src="https://img.shields.io/badge/Tests-80%20passed-2EA44F?style=for-the-badge" alt="80 tests passed"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-3DA639?style=for-the-badge" alt="MIT License"></a>
 
 <br><br>
@@ -23,7 +23,7 @@ Rust + GPUI · 本地优先 · MIT
 
 <br>
 
-ElyCode 是一个使用 Rust 与 GPUI 编写的代码与文本编辑器。主窗口包含资源管理器、编辑器标签页、Git 面板与状态栏；设置、语法插件、远程工作区和数据库工作页按需打开。程序不依赖账户或云端服务，配置、会话与连接记录保存在本机。
+PolarisCode 是一个使用 Rust 与 GPUI 编写的代码与文本编辑器。主窗口包含资源管理器、编辑器标签页、Git 面板与状态栏；设置、语法插件、远程工作区和数据库工作页按需打开。程序不依赖账户或云端服务，配置、会话与连接记录保存在本机。
 
 > [!NOTE]
 > Windows 10/11 已完成构建、单元测试与启动验证。macOS 与 Linux 使用同一套 GPUI 代码，尚未完成实机验收。
@@ -31,20 +31,18 @@ ElyCode 是一个使用 Rust 与 GPUI 编写的代码与文本编辑器。主窗
 ## 界面
 
 <div align="center">
-  <a href="docs/readme/demo.gif">
-    <img src="docs/readme/demo.gif" alt="ElyCode 产品演示" width="900">
-  </a>
+  <img src="docs/readme/editor.png" alt="PolarisCode 编辑器界面" width="1000">
   <br>
-  <sub>编辑器、Git、主题与数据库工作页</sub>
+  <sub>编辑器、Git、数据库工作页与外观设置</sub>
 </div>
 
 <br>
 
 | 编辑器 | Git 面板 |
 | :---: | :---: |
-| <img src="docs/readme/editor.png" alt="ElyCode 编辑器界面" width="100%"> | <img src="docs/readme/git.png" alt="ElyCode Git 面板" width="100%"> |
+| <img src="docs/readme/editor.png" alt="PolarisCode 编辑器界面" width="100%"> | <img src="docs/readme/git.png" alt="PolarisCode Git 面板" width="100%"> |
 | **数据库与 SQL 控制台** | **外观设置** |
-| <img src="docs/readme/database.png" alt="ElyCode 数据库工作页与 SQL 控制台" width="100%"> | <img src="docs/readme/themes.png" alt="ElyCode 外观设置与主题列表" width="100%"> |
+| <img src="docs/readme/database.png" alt="PolarisCode 数据库工作页与 SQL 控制台" width="100%"> | <img src="docs/readme/themes.png" alt="PolarisCode 外观设置与主题列表" width="100%"> |
 
 <div align="center">
   <sub>界面截图来自 Windows 构建，数据库示例使用本仓库文件与提交记录生成的本地 SQLite 索引。</sub>
@@ -82,7 +80,7 @@ ElyCode 是一个使用 Rust 与 GPUI 编写的代码与文本编辑器。主窗
 cargo build --release
 
 # 运行
-.\target\release\elycode.exe
+.\target\release\polariscode.exe
 ```
 
 开发构建与检查：
@@ -136,7 +134,7 @@ vendor/ely-terminal  ConPTY resize / 点击聚焦的本地补丁
 | 项目 | 状态 |
 | --- | --- |
 | Windows 10 Pro 19045 x64 | 已构建、测试与启动验证 |
-| 单元测试 | **79 passed** |
+| 单元测试 | **80 passed** |
 | SQLite | 已实测连接、结构、编辑与 SQL 控制台 |
 | PostgreSQL / MySQL / ODBC | 已实现，需要目标服务器与驱动验收 |
 | SSH / SFTP | 已用 `test.rebex.net` 实测登录、目录与远程编辑 |
@@ -153,4 +151,4 @@ vendor/ely-terminal  ConPTY resize / 点击聚焦的本地补丁
 
 ## 许可
 
-ElyCode 使用 [MIT License](LICENSE)。
+PolarisCode 使用 [MIT License](LICENSE)。

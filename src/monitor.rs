@@ -30,7 +30,7 @@ const MAX_FAILURES: u32 = 5;
 const RETRY_DELAYS: [u64; 5] = [2, 5, 10, 20, 30];
 
 /// 采集脚本的块标记前缀。
-pub const MARKER_PREFIX: &str = "@@ELYCODE_METRICS_";
+pub const MARKER_PREFIX: &str = "@@POLARISCODE_METRICS_";
 
 /// 每次采集使用的唯一块标记。
 pub fn marker_prefix() -> String {
